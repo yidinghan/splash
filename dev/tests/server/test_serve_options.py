@@ -207,6 +207,11 @@ OPTIONS = {
         {"0": 0.0, "0.25": 0.25, "2": 2.0},
         ("", "-0.1", "2.1", "nan", "inf", "bad"),
     ),
+    "--expert-spec-drop-weight": values(
+        "--expert-spec-drop-weight",
+        {"0": 0.0, "0.0": 0.0, "0.1": 0.1, "0.5": 0.5},
+        ("", "-0.01", "0.51", "nan", "inf", "half"),
+    ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",
         {"auto": None, "AUTO": None, "1200M": 1200 * 1024**2},

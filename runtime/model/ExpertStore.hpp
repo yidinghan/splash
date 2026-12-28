@@ -45,6 +45,8 @@ struct ExpertStoreOptions final {
   bool fileCache = false;
   // Score margin for decode routing to prefer resident experts past the top half of top-k; zero disables it.
   float routeMargin = 0.0f;
+  // Drops absent routed experts on speculative decode rows up to this share of a row's routed weight; zero turns off.
+  float specDropWeight = 0.0f;
 };
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {

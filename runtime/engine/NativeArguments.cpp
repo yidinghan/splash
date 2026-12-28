@@ -186,6 +186,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (!parseFinite(value, margin) || margin < 0.0 || margin > 2.0)
         throw UsageError("--expert-route-margin requires a number in [0, 2]");
       resources.expertRouteMargin = static_cast<float>(margin);
+    } else if (option == "--expert-spec-drop-weight") {
+      double weight = 0.0;
+      if (!parseFinite(value, weight) || weight < 0.0 || weight > 0.5)
+        throw UsageError("--expert-spec-drop-weight requires a number in [0, 0.5]");
+      resources.expertSpecDropWeight = static_cast<float>(weight);
     } else if (option == "--sparse-kv-memory") {
       uint64_t bytes = 0;
       if (value != "auto" && !parsePositive(value, bytes))

@@ -1079,6 +1079,7 @@ def main_args(**overrides):
             "expert_memory": None,
             "expert_file_cache": "off",
             "expert_route_margin": 0.0,
+            "expert_spec_drop_weight": 0.0,
             "sparse_kv_memory": None,
             "weights": "original",
             "kv_format": "int8",

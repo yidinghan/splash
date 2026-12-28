@@ -96,6 +96,15 @@ struct StreamedSettings final {
     options.expertRouteMargin = static_cast<float>(margin);
     return true;
   }
+  if (option == "--expert-spec-drop-weight") {
+    double weight = 0.0;
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), weight);
+    if (error != std::errc{} || end != value.data() + value.size() || !std::isfinite(weight) || weight < 0.0 ||
+        weight > 0.5)
+      throw std::invalid_argument("--expert-spec-drop-weight takes a number in [0, 0.5]");
+    options.expertSpecDropWeight = static_cast<float>(weight);
+    return true;
+  }
   const bool experts = option == "--expert-memory";
   if (!experts && option != "--ple-memory") return false;
   const bool named = planned && (value == "auto" || value == "off");

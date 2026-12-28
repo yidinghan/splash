@@ -48,6 +48,9 @@ constexpr uint32_t kFillExperts = 8;
 constexpr int kGuestSizes = 4;
 // A load of at least this many routes per expert of a block routes nearly all of them.
 constexpr uint64_t kLongChunkRoutes = 3;
+// Speculative decode rows keep at least this share of their routed weight when dropping absent experts.
+constexpr float kSpecDropMinMass = 0.70f;
+constexpr uint32_t kSpecDropMinDepth = 1;
 
 enum class LoadUse : size_t { Prefill, Decode };
 
@@ -315,6 +318,10 @@ struct ExpertStore::Impl {
   struct PartTiles final {
     metal::MetalBuffer descriptors, count;
   };
+  struct SpecDropBuffers final {
+    uint32_t lanes = 0;
+    metal::MetalBuffer laneRows, selectedExperts, routingWeights, routeRows;
+  };
   // The rows that predict the next block's routes: a step's, up to predictingRows. A decode step's are its lanes' rows
   // packed from row 0; the selector writes them before the load's GPU work.
   struct RoutedRows final {
@@ -329,8 +336,10 @@ struct ExpertStore::Impl {
     }
   };
 
-  Impl(metal::MetalBackend &backend, ops::MoeShape shape, Geometry geometry, std::shared_ptr<SsdReaders> readers)
-      : backend(backend), shape(shape), geometry(std::move(geometry)), readers(std::move(readers)) {}
+  Impl(metal::MetalBackend &backend, ops::MoeShape shape, Geometry geometry, std::shared_ptr<SsdReaders> readers,
+       float specDropWeight)
+      : backend(backend), shape(shape), geometry(std::move(geometry)), readers(std::move(readers)),
+        specDropWeight(specDropWeight) {}
   // The readers write into this store's memory.
   ~Impl() {
     if (ahead.batch) readers->stop(*ahead.batch);
@@ -338,9 +347,11 @@ struct ExpertStore::Impl {
 
   // Round `round` of `rounds` of a block's load; `nextBlock` is the next streamed block to read ahead, if any.
   void load(uint32_t block, LoadUse use, uint32_t rows, std::optional<uint32_t> nextBlock,
-            std::span<const PartTiles> parts, uint32_t round, uint32_t rounds, const RoutedRows &routed);
+            std::span<const PartTiles> parts, uint32_t round, uint32_t rounds, const RoutedRows &routed,
+            const SpecDropBuffers &specDrop);
+  [[nodiscard]] bool dropSpeculative(uint32_t block, uint32_t rows, const SpecDropBuffers &spec);
   void route(uint32_t block, std::span<const std::span<const MoeTileDescriptor>> parts, bool chunk, uint32_t guests,
-             ExpertStoreStats::Use &use);
+             ExpertStoreStats::Use &use, bool hasDropped = false);
   [[nodiscard]] static bool cycleLoad(uint32_t rows) noexcept { return rows <= kCycleRows; }
   [[nodiscard]] bool longChunk(uint32_t rows) const noexcept {
     return uint64_t{rows} * shape.expertsPerToken >= kLongChunkRoutes * shape.experts;
@@ -441,6 +452,7 @@ struct ExpertStore::Impl {
   const Geometry geometry;
   const std::shared_ptr<SsdReaders> readers;
   float routeMargin = 0.0f;
+  const float specDropWeight = 0.0f;
   // Keeps the sources open (StreamedBlocks).
   std::shared_ptr<const void> files;
   // The same sources opened for cached reads; a failed or changed reopen keeps the original.
@@ -496,6 +508,10 @@ struct ExpertStore::Impl {
   std::vector<std::span<const MoeTileDescriptor>> partTiles;
   // The serial of the load that last routed each expert.
   std::vector<uint64_t> routedIn;
+  // Scratch for speculative decode expert dropping (dropSpeculative).
+  std::vector<uint8_t> specDropped, specPinned;
+  std::vector<float> specWeight, specRowOrigSum, specRowKeptSum;
+  std::vector<uint32_t> specCandidates, specRowDepth, specRowKeptCount;
   std::string failure;
   bool fillFailed = false;
   ExpertStoreStats counters;
@@ -523,11 +539,142 @@ void ExpertStore::Impl::evict(Size &size, uint32_t slot) {
   --counters.resident;
 }
 
+// Drops low-weight absent experts that appear solely on speculative decode rows (never on any lane's anchor row),
+// marking their routes ~0u and renormalizing surviving routed weights to preserve each row's original routed weight sum.
+bool ExpertStore::Impl::dropSpeculative(uint32_t index, uint32_t rows, const SpecDropBuffers &spec) {
+  if (specDropWeight <= 0.0f || !spec.lanes) return false;
+  const auto *lanes = static_cast<const SplashLaneRows *>(spec.laneRows.contents());
+  const auto *selected = static_cast<const uint32_t *>(spec.selectedExperts.contents());
+  auto *weights = static_cast<float *>(spec.routingWeights.contents());
+  auto *routeRows = static_cast<uint32_t *>(spec.routeRows.contents());
+  if (!lanes || !selected || !weights || !routeRows) return false;
+  const SplashLaneRows &last = lanes[spec.lanes - 1];
+  const uint32_t activeRows = static_cast<uint32_t>(std::min<uint64_t>(rows, uint64_t{last.first} + last.rows));
+  if (!activeRows) return false;
+
+  specRowDepth.assign(activeRows, 0);
+  bool hasSpecRow = false;
+  for (uint32_t lane = 0; lane < spec.lanes; ++lane) {
+    const uint32_t first = lanes[lane].first;
+    const uint32_t count = lanes[lane].rows;
+    for (uint32_t offset = 1; offset < count && first + offset < activeRows; ++offset) {
+      specRowDepth[first + offset] = offset;
+      if (offset >= kSpecDropMinDepth) hasSpecRow = true;
+    }
+  }
+  if (!hasSpecRow) return false;
+
+  const Block &block = blocks[index];
+  const uint32_t stride = shape.routesPerToken();
+  const uint32_t topK = shape.expertsPerToken;
+  specRowOrigSum.assign(activeRows, 0.0f);
+  specRowKeptSum.assign(activeRows, 0.0f);
+  specRowKeptCount.assign(activeRows, topK);
+  specPinned.assign(shape.experts, 0);
+  specWeight.assign(shape.experts, -1.0f);
+  specCandidates.clear();
+
+  for (uint32_t row = 0; row < activeRows; ++row) {
+    const uint64_t base = uint64_t{row} * stride;
+    float sum = 0.0f;
+    bool finite = true;
+    for (uint32_t slot = 0; slot < topK; ++slot) {
+      const float w = weights[base + slot];
+      if (!std::isfinite(w) || w < 0.0f) finite = false;
+      sum += w;
+    }
+    specRowOrigSum[row] = sum;
+    specRowKeptSum[row] = sum;
+    const bool eligibleRow = finite && sum > 0.0f && specRowDepth[row] >= kSpecDropMinDepth;
+    const float maxDrop = specDropWeight * sum;
+    for (uint32_t slot = 0; slot < topK; ++slot) {
+      const uint32_t expert = selected[base + slot];
+      if (expert >= shape.experts || block.slot[expert] != kNoSlot) continue;
+      const float w = weights[base + slot];
+      if (!eligibleRow || w > maxDrop) {
+        specPinned[expert] = 1;
+        continue;
+      }
+      if (specWeight[expert] < 0.0f) {
+        specWeight[expert] = 0.0f;
+        specCandidates.push_back(expert);
+      }
+      specWeight[expert] += w;
+    }
+  }
+
+  std::erase_if(specCandidates, [&](uint32_t expert) { return specPinned[expert] != 0; });
+  if (specCandidates.empty()) return false;
+  // Drop lightest absent experts first so each row retains the highest-weight routes within its mass floor.
+  std::ranges::sort(specCandidates, [&](uint32_t a, uint32_t b) {
+    if (specWeight[a] != specWeight[b]) return specWeight[a] < specWeight[b];
+    return a < b;
+  });
+
+  specDropped.assign(shape.experts, 0);
+  bool anyDropped = false;
+  for (const uint32_t expert : specCandidates) {
+    bool fits = true;
+    for (uint32_t row = 0; row < activeRows; ++row) {
+      if (specRowDepth[row] < kSpecDropMinDepth) continue;
+      const uint64_t base = uint64_t{row} * stride;
+      uint32_t count = 0;
+      float mass = 0.0f;
+      for (uint32_t slot = 0; slot < topK; ++slot) {
+        if (selected[base + slot] == expert) {
+          ++count;
+          mass += weights[base + slot];
+        }
+      }
+      if (!count) continue;
+      if (specRowKeptCount[row] <= count || specRowKeptSum[row] - mass < kSpecDropMinMass * specRowOrigSum[row]) {
+        fits = false;
+        break;
+      }
+    }
+    if (!fits) continue;
+    specDropped[expert] = 1;
+    anyDropped = true;
+    for (uint32_t row = 0; row < activeRows; ++row) {
+      if (specRowDepth[row] < kSpecDropMinDepth) continue;
+      const uint64_t base = uint64_t{row} * stride;
+      for (uint32_t slot = 0; slot < topK; ++slot) {
+        if (selected[base + slot] == expert) {
+          --specRowKeptCount[row];
+          specRowKeptSum[row] -= weights[base + slot];
+        }
+      }
+    }
+  }
+  if (!anyDropped) return false;
+
+  for (uint32_t row = 0; row < activeRows; ++row) {
+    if (specRowKeptCount[row] == topK) continue;
+    const uint64_t base = uint64_t{row} * stride;
+    float keptSum = 0.0f;
+    for (uint32_t slot = 0; slot < topK; ++slot) {
+      const uint32_t expert = selected[base + slot];
+      if (expert >= shape.experts || !specDropped[expert]) keptSum += weights[base + slot];
+    }
+    const float scale = specRowOrigSum[row] / keptSum;
+    for (uint32_t slot = 0; slot < topK; ++slot) {
+      const uint32_t expert = selected[base + slot];
+      if (expert < shape.experts && specDropped[expert]) {
+        routeRows[base + slot] = ~0u;
+        weights[base + slot] = 0.0f;
+      } else {
+        weights[base + slot] *= scale;
+      }
+    }
+  }
+  return true;
+}
+
 // Resident experts keep their slots; the others claim one each, in expert order. A long chunk routes nearly every
 // expert: of those it lacks, up to `guests` past the block's even share of its size's slots become guests, which only
 // the load table names, so that the size keeps what it holds.
 void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const MoeTileDescriptor>> parts, bool chunk,
-                              uint32_t guests, ExpertStoreStats::Use &use) {
+                              uint32_t guests, ExpertStoreStats::Use &use, bool hasDropped) {
   Block &block = blocks[index];
   Size &size = sizes[block.size];
   ++serial;
@@ -543,6 +690,11 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
       if (const uint32_t slot = block.slot[expert]; slot != kNoSlot) {
         size.recycling.touch(slot, serial, chunk);
         loadTable[expert] = slot;
+        continue;
+      }
+      if (hasDropped && specDropped[expert]) {
+        // Slot 0 of the floor chunk is always live; moe_combine skips dropped routes marked ~0u.
+        loadTable[expert] = 0;
         continue;
       }
       pending.push_back({expert, kNoSlot});
@@ -1151,7 +1303,7 @@ void ExpertStore::Impl::publish() {
 
 void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, std::optional<uint32_t> nextBlock,
                              std::span<const PartTiles> parts, uint32_t round, uint32_t rounds,
-                             const RoutedRows &routed) {
+                             const RoutedRows &routed, const SpecDropBuffers &specDrop) {
   std::lock_guard lock(mutex);
   static_cast<uint32_t *>(grid.contents())[1] = 0;
   staged.clear();
@@ -1172,8 +1324,10 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, std
         partTiles.push_back({descriptors, counted->tiles});
       }
       // Only long prefill chunks scan; decode steps and short prefills feed ARC's T1/T2.
+      const bool hasDropped =
+          loadUse == LoadUse::Decode && parts.size() == 1 && dropSpeculative(index, rows, specDrop);
       route(index, partTiles, loadUse == LoadUse::Prefill && longChunk(rows),
-            guested(size, rows) ? geometry.guests : 0, use);
+            guested(size, rows) ? geometry.guests : 0, use, hasDropped);
       if (loadUse == LoadUse::Prefill)
         for (uint32_t expert = 0; expert < shape.experts; ++expert)
           blocks[index].promptLoads[expert] += routedIn[expert] == serial;
@@ -1225,10 +1379,13 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, std
 
 ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, ops::MoeShape shape,
                          ExpertStoreOptions options)
-    : impl_(std::make_shared<Impl>(backend, shape, geometryOf(streamed, shape), std::move(options.readers))) {
+    : impl_(std::make_shared<Impl>(backend, shape, geometryOf(streamed, shape), std::move(options.readers),
+                                   options.specDropWeight)) {
   Impl &impl = *impl_;
   const Geometry &geometry = impl.geometry;
-  if (!options.memoryBytes || !impl.readers) throw std::invalid_argument("invalid expert store");
+  if (!options.memoryBytes || !impl.readers || !std::isfinite(options.specDropWeight) ||
+      options.specDropWeight < 0.0f || options.specDropWeight > 0.5f)
+    throw std::invalid_argument("invalid expert store");
   if (!std::isfinite(options.routeMargin) || options.routeMargin < 0.0f || options.routeMargin > 2.0f)
     throw std::invalid_argument("expert route margin must be in [0, 2]");
   impl.routeMargin = options.routeMargin;
@@ -1514,6 +1671,12 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
                         shape, parts.front().plan->configuration().router, nextTable,
                         use == LoadUse::Decode ? impl.routeMargin : 0.0f);
   }
+  Impl::SpecDropBuffers specDrop;
+  if (impl.specDropWeight > 0.0f && use == LoadUse::Decode && parts.size() == 1) {
+    const ops::MoeBuffers &step = *parts.front().buffers;
+    specDrop = {step.lanes, step.laneRows, step.scratch.selectedExperts, step.scratch.routingWeights,
+                step.scratch.routeRows};
+  }
   // An idle GPU takes about as long to come back to full speed as a cycle's load lasts.
   const metal::HostStepGpu gpu = Impl::cycleLoad(rows) ? metal::HostStepGpu::Awake : metal::HostStepGpu::Idle;
   const auto timed = [impl = impl_, use](const metal::HostStepTiming &timing) {
@@ -1531,12 +1694,18 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
     const auto addOwn = [own] {
       for (const std::function<void()> &part : own) part();
     };
+    std::vector<metal::MetalBuffer> writes{impl.tables, impl.loadTables, impl.staging,
+                                           impl.jobs,   impl.sources,    impl.grid};
+    const Impl::SpecDropBuffers roundSpec = round == 0 ? specDrop : Impl::SpecDropBuffers{};
+    if (roundSpec.lanes) {
+      writes.push_back(roundSpec.routeRows);
+      writes.push_back(roundSpec.routingWeights);
+    }
     graph.host(
-        [impl = impl_, block, use, rows, ahead, tiles, round, rounds, routed] {
-          impl->load(block, use, rows, ahead, tiles, round, rounds, routed);
+        [impl = impl_, block, use, rows, ahead, tiles, round, rounds, routed, roundSpec] {
+          impl->load(block, use, rows, ahead, tiles, round, rounds, routed, roundSpec);
         },
-        timed, gpu, startAhead, own.empty() ? std::function<void()>{} : addOwn,
-        {impl.tables, impl.loadTables, impl.staging, impl.jobs, impl.sources, impl.grid});
+        timed, gpu, startAhead, own.empty() ? std::function<void()>{} : addOwn, std::move(writes));
     ops::MoE::addExpertLoad(graph, impl.staging, size.chunks, impl.jobs, impl.sources, size.load,
                             static_cast<uint32_t>(std::min<uint64_t>(routable, impl.places.count)),
                             metal::IndirectGrid{impl.grid, 0});
@@ -1584,7 +1753,9 @@ bool ExpertStore::fillFree() {
 void ExpertStore::setPasses(uint32_t block, uint32_t passes) {
   if (!passes) throw std::invalid_argument("an expert block's pass count must be positive");
   std::lock_guard lock(impl_->mutex);
-  impl_->blocks.at(block).passes = passes;
+  Impl::Block &entry = impl_->blocks.at(block);
+  impl_->sizes[entry.size].passSum = impl_->sizes[entry.size].passSum - entry.passes + passes;
+  entry.passes = passes;
 }
 
 ExpertStoreStats ExpertStore::stats() const {

@@ -62,7 +62,8 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                              .readers = options.readers,
                              .loanBytes = loanBytes,
                              .fileCache = options.expertFileCache,
-                             .routeMargin = options.expertRouteMargin};
+                             .routeMargin = options.expertRouteMargin,
+                             .specDropWeight = options.expertSpecDropWeight};
   // Lent memory comes and goes in eighths: a claim takes little more than it needs.
   if (experts.lentBytes)
     experts.elasticChunkBytes = std::min(kExpertElasticChunkBytes, experts.lentBytes / 8);

@@ -310,6 +310,16 @@ def parse_expert_route_margin(value):
     return 0.0 if margin == 0.0 else margin
 
 
+def parse_expert_spec_drop_weight(value):
+    try:
+        weight = float(value)
+    except ValueError:
+        weight = math.nan
+    if not math.isfinite(weight) or weight < 0.0 or weight > 0.5:
+        raise argparse.ArgumentTypeError("must be a number from 0 to 0.5 such as 0.1")
+    return weight
+
+
 # Must equal the engine's own value.
 DEFAULT_DECODE_GAP_MS = 500
 # Past its loop-stall budget the server takes a silent engine for hung.
@@ -657,6 +667,21 @@ SERVE_OPTIONS = (
             "unchanged (default: 0, disabled)",
         ),
         engine=EngineArgument("--expert-route-margin"),
+        needs="experts",
+    ),
+    ServeOption(
+        "--expert-spec-drop-weight",
+        "memory",
+        dict(
+            type=parse_expert_spec_drop_weight,
+            default=0.0,
+            metavar="WEIGHT",
+            help="skip SSD reads of absent routed experts on speculative "
+            "decode rows when their share of a row's routed weight is at most "
+            "WEIGHT, from 0 to 0.5, renormalizing the kept routes while "
+            "keeping every anchor row exact (default: 0, off)",
+        ),
+        engine=EngineArgument("--expert-spec-drop-weight"),
         needs="experts",
     ),
     ServeOption(
