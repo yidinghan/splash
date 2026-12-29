@@ -7,6 +7,7 @@
 #include "model/ExpertChunkLayout.hpp"
 #include "model/ExpertStoreStats.hpp"
 #include "model/GgufImage.hpp"
+#include "model/LayerLoop.hpp"
 #include "model/SsdReaders.hpp"
 #include "model/WeightMemory.hpp"
 #include "ops/MoE.hpp"
@@ -75,6 +76,8 @@ public:
   [[nodiscard]] bool fillFree();
   // Passes a token runs over `block`, weighting fillFree(); defaults to 1.
   void setPasses(uint32_t block, uint32_t passes);
+  // Soft-pins sizes whose blocks repeat across a layer loop so earlier passes survive until the next pass.
+  void setLoop(LayerLoop loop);
   [[nodiscard]] ExpertStoreStats stats() const;
   // Source bytes read by loads, as the last round published them; any thread, never waits for a load.
   [[nodiscard]] uint64_t readBytes() const;

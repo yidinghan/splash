@@ -17,10 +17,38 @@ void SlotRecycler::append(uint32_t slot, List list) {
   links_.append(slots(list), slot);
 }
 
-uint32_t SlotRecycler::oldest(List list, uint64_t load) const {
-  uint32_t slot = list == Scan ? scans_.head : list == Recent ? recent_.head : frequent_.head;
-  while (slot != kNoSlot && lastLoad_[slot] == load) slot = links_.next(slot);
-  return slot;
+bool SlotRecycler::softPinned(uint32_t slot, uint64_t load) const noexcept {
+  // Scan slots stay immediately evictable so prefill never crowds out frequent slots.
+  return pinWindow_ && list_[slot] != Scan && lastLoad_[slot] && load > lastLoad_[slot] &&
+         load - lastLoad_[slot] <= pinWindow_;
+}
+
+uint32_t SlotRecycler::selectFrequent(std::optional<uint64_t> load, bool allowSoft) {
+  const uint32_t count = frequent_.count;
+  uint32_t slot = frequent_.head, fallback = kNoSlot;
+  uint8_t fallbackFreq = UINT8_MAX;
+  for (uint32_t step = 0; step < count && slot != kNoSlot; ++step) {
+    const uint32_t next = links_.next(slot);
+    if (!load || (lastLoad_[slot] != *load && (allowSoft || !softPinned(slot, *load)))) {
+      if (frequency_[slot] == 0) return slot;
+      --frequency_[slot];
+      unlink(slot);
+      append(slot, Frequent);
+      if (frequency_[slot] < fallbackFreq) {
+        fallback = slot;
+        fallbackFreq = frequency_[slot];
+      }
+    }
+    slot = next;
+  }
+  return fallback;
+}
+
+uint32_t SlotRecycler::selectVictim(List list, uint64_t load, bool allowSoft) {
+  if (list == Frequent) return selectFrequent(load, allowSoft);
+  for (uint32_t slot = list == Scan ? scans_.head : recent_.head; slot != kNoSlot; slot = links_.next(slot))
+    if (lastLoad_[slot] != load && (allowSoft || !softPinned(slot, load))) return slot;
+  return kNoSlot;
 }
 
 void SlotRecycler::addGhost(uint64_t key, List list) {
@@ -72,16 +100,22 @@ void SlotRecycler::evict(uint32_t slot, bool ghost) {
   unlink(slot);
   if (ghost && list != Scan) addGhost(slotOf_.key(slot), list);
   slotOf_.erase(slot);
+  frequency_[slot] = 0;
 }
 
 uint32_t SlotRecycler::replace(uint64_t load, bool frequentGhost) {
   // Unpinned scan slots go FIFO before T1 or T2 so scans do not displace frequent keys.
-  uint32_t slot = oldest(Scan, load);
+  uint32_t slot = selectVictim(Scan, load, true);
   if (slot == kNoSlot) {
     const bool fromRecent =
         recent_.count && (recent_.count > target_ || (frequentGhost && recent_.count == target_));
-    slot = oldest(fromRecent ? Recent : Frequent, load);
-    if (slot == kNoSlot) slot = oldest(fromRecent ? Frequent : Recent, load);
+    const List first = fromRecent ? Recent : Frequent, second = fromRecent ? Frequent : Recent;
+    slot = selectVictim(first, load, false);
+    if (slot == kNoSlot) slot = selectVictim(second, load, false);
+    if (slot == kNoSlot && pinWindow_) {
+      slot = selectVictim(first, load, true);
+      if (slot == kNoSlot) slot = selectVictim(second, load, true);
+    }
   }
   if (slot == kNoSlot) throw std::runtime_error("a slot recycler holds fewer slots than one load's keys");
   evict(slot, true);
@@ -95,6 +129,7 @@ std::optional<uint32_t> SlotRecycler::find(uint64_t key) const noexcept {
 }
 
 void SlotRecycler::touch(uint32_t slot, uint64_t load, bool chunk) {
+  const bool sameLoad = lastLoad_[slot] == load;
   lastLoad_[slot] = load;
   // A scan refreshes its own FIFO window without moving T1 or T2; non-scans promote to T2.
   if (chunk) {
@@ -104,6 +139,7 @@ void SlotRecycler::touch(uint32_t slot, uint64_t load, bool chunk) {
     }
     return;
   }
+  if (!sameLoad && frequency_[slot] < kMaxFrequency) ++frequency_[slot];
   unlink(slot);
   append(slot, Frequent);
 }
@@ -140,8 +176,9 @@ uint32_t SlotRecycler::claim(uint64_t key, uint64_t load, bool chunk) {
           slot = replace(load, false);
         } else {
           // Scan and T1 hold every slot: their oldest goes without a ghost.
-          slot = oldest(Scan, load);
-          if (slot == kNoSlot) slot = oldest(Recent, load);
+          slot = selectVictim(Scan, load, true);
+          if (slot == kNoSlot) slot = selectVictim(Recent, load, false);
+          if (slot == kNoSlot && pinWindow_) slot = selectVictim(Recent, load, true);
           if (slot == kNoSlot) throw std::runtime_error("a slot recycler holds fewer slots than one load's keys");
           evict(slot, false);
         }
@@ -154,6 +191,7 @@ uint32_t SlotRecycler::claim(uint64_t key, uint64_t load, bool chunk) {
     }
   }
   lastLoad_[slot] = load;
+  frequency_[slot] = frequent ? 1 : 0;
   slotOf_.insert(key, slot);
   append(slot, frequent ? Frequent : chunk ? Scan : Recent);
   return slot;
@@ -165,6 +203,7 @@ void SlotRecycler::free(uint32_t slot) {
     slotOf_.erase(slot);
     free_.push_back(slot);
   }
+  frequency_[slot] = 0;
   lastLoad_[slot] = 0;
 }
 
@@ -176,6 +215,7 @@ void SlotRecycler::reset() {
   free_.clear();
   for (uint32_t slot = size(); slot-- > 0;) free_.push_back(slot);
   std::ranges::fill(list_, uint8_t{Free});
+  std::ranges::fill(frequency_, uint8_t{0});
   std::ranges::fill(lastLoad_, 0);
 }
 
@@ -189,6 +229,7 @@ void SlotRecycler::resize(uint32_t slots) {
     keepGhosts(slots);
   }
   list_.resize(slots, Free);
+  frequency_.resize(slots, 0);
   links_.resize(slots);
   lastLoad_.resize(slots, 0);
   for (uint32_t slot = slots; slot-- > held;) free_.push_back(slot);
@@ -211,8 +252,8 @@ void SlotRecycler::compact(uint32_t slots, const std::function<void(uint32_t)> &
     uint32_t slot = scans_.head;
     if (slot == kNoSlot) {
       const bool fromRecent = recent_.count > target_;
-      slot = fromRecent ? recent_.head : frequent_.head;
-      if (slot == kNoSlot) slot = fromRecent ? frequent_.head : recent_.head;
+      slot = fromRecent ? recent_.head : selectFrequent(std::nullopt, true);
+      if (slot == kNoSlot) slot = fromRecent ? selectFrequent(std::nullopt, true) : recent_.head;
     }
     evict(slot, false);
     lastLoad_[slot] = 0;
@@ -231,6 +272,8 @@ void SlotRecycler::compact(uint32_t slots, const std::function<void(uint32_t)> &
     list_[to] = list;
     list_[from] = Free;
     lastLoad_[to] = lastLoad_[from];
+    frequency_[to] = frequency_[from];
+    frequency_[from] = 0;
     slotOf_.replace(from, to);
     moved(from, to);
   }
