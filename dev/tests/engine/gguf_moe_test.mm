@@ -2303,12 +2303,16 @@ int routePruning(MetalBackend &backend) {
   std::mt19937 rng(739);
   const MoeShape shape = kShape;
   Model m = makeModel(backend, shape, Q4K, true, rng);
-  // Craft router weights so even rows peak sharply on expert 0 (>97% mass for both softmax and sigmoid)
-  // while odd rows spread evenly across 0..kTopK-1.
+  // Craft router weights so even rows peak sharply on expert 0 (>97% mass for both softmax and sigmoid) with
+  // tail experts 1..kTopK-1, while odd rows spread evenly across expert 0 and disjoint experts kTopK..2*kTopK-2
+  // so pruning even rows' tails eliminates whole expert tiles at every batch size.
+  static_assert(2 * kTopK - 1 <= kExperts, "routePruning requires disjoint tail experts for even and odd rows");
   m.router.values.assign(uint64_t{kExperts} * kHidden, 0.0f);
   for (uint32_t e = 0; e < kExperts; ++e) {
-    m.router.values[uint64_t{e} * kHidden + 0] = e == 0 ? 8.0f : (e == 1 ? -4.0f : -8.0f);
-    m.router.values[uint64_t{e} * kHidden + 1] = e < kTopK ? 2.0f : -8.0f;
+    m.router.values[uint64_t{e} * kHidden + 0] =
+        e == 0 ? 8.0f : (e == 1 ? -4.0f : (e < kTopK ? -7.0f : -9.0f));
+    m.router.values[uint64_t{e} * kHidden + 1] =
+        (e == 0 || (e >= kTopK && e < 2 * kTopK - 1)) ? 2.0f : -9.0f;
   }
   m.router.segment = floatSegment(backend, m.router.values, kExperts, kHidden);
   m.weights.router = m.router.segment;
@@ -2440,11 +2444,16 @@ int routePruning(MetalBackend &backend) {
                 base.output == basePass1.output && base.tileCount == basePass1.tileCount,
             "default MoeRoutePruning differed across passes");
 
-    // top_p with default minK=0 (floor 1) prunes peaked even rows down to 1 expert.
+    // top_p with default minK=0 (floor 1) prunes peaked even rows down to 1 expert and eliminates tail tiles.
     const PrunedRun topPOnly = runStep(plan, {.topP = 0.85f, .minK = 0, .loopPassTopK = 0}, 0, usesCombineShared);
     checkPrunedInvariants(topPOnly, rows, 1u, kTopK, 1u, "topP=0.85 minK=0");
-    if (kTopK > 1)
+    if (kTopK > 1) {
+      uint32_t liveRoutes = 0;
+      for (uint32_t r = 0; r < rows; ++r)
+        for (uint32_t slot = 0; slot < kTopK; ++slot) liveRoutes += topPOnly.selected[r * kRoutes + slot] < kExperts;
+      require(liveRoutes < rows * kTopK, "top_p pruning did not reduce live route count");
       require(topPOnly.tileCount < base.tileCount, "top_p pruning did not reduce live tile count");
+    }
 
     // top_p with minK=2 enforces at least 2 experts on peaked rows.
     const uint32_t minK = std::min(2u, kTopK);

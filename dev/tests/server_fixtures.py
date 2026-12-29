@@ -1085,6 +1085,7 @@ def main_args(**overrides):
             "expert_spec_drop_weight": 0.0,
             "sparse_kv_memory": None,
             "weights": "original",
+            "token_weights": "as-stored",
             "kv_format": "int8",
             "state_format": "fp32",
             "cached_states": "int8",
