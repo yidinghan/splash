@@ -16,6 +16,7 @@
 #define SPLASH_MOE_WIDE_EXPERT_SLOTS 512u
 
 // resident_margin biases resident experts after protected_k top ranks; routing weights still use raw scores.
+// top_p / min_k / max_k apply opt-in confidence-adaptive pruning and looped pass top-k capping after selection.
 struct MoeRouteParams {
   uint32_t rows;
   uint32_t input_size;
@@ -23,10 +24,13 @@ struct MoeRouteParams {
   uint32_t top_k;
   float resident_margin;
   uint32_t protected_k;
+  float top_p;
+  uint32_t min_k;
+  uint32_t max_k;
 };
 
-static_assert(sizeof(MoeRouteParams) == 24,
-              "MoE routing parameters are 24 bytes on both sides");
+static_assert(sizeof(MoeRouteParams) == 36,
+              "MoE routing parameters are 36 bytes on both sides");
 
 // scale multiplies the routing weights of a biased selection (ops::MoeShape::selectionBias).
 struct MoeBiasedRouteParams {
@@ -34,8 +38,8 @@ struct MoeBiasedRouteParams {
   float scale;
 };
 
-static_assert(sizeof(MoeBiasedRouteParams) == 28,
-              "biased MoE routing parameters are 28 bytes on both sides");
+static_assert(sizeof(MoeBiasedRouteParams) == 40,
+              "biased MoE routing parameters are 40 bytes on both sides");
 
 // At most tile_rows routes of one expert: grouped rows [first_row, first_row + rows). Ids from
 // `experts` on are slices of the shared expert.

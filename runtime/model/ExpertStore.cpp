@@ -577,14 +577,18 @@ bool ExpertStore::Impl::dropSpeculative(uint32_t index, uint32_t rows, const Spe
   for (uint32_t row = 0; row < activeRows; ++row) {
     const uint64_t base = uint64_t{row} * stride;
     float sum = 0.0f;
+    uint32_t live = 0;
     bool finite = true;
     for (uint32_t slot = 0; slot < topK; ++slot) {
+      if (selected[base + slot] >= shape.experts) continue;
+      ++live;
       const float w = weights[base + slot];
       if (!std::isfinite(w) || w < 0.0f) finite = false;
       sum += w;
     }
     specRowOrigSum[row] = sum;
     specRowKeptSum[row] = sum;
+    specRowKeptCount[row] = live;
     const bool eligibleRow = finite && sum > 0.0f && specRowDepth[row] >= kSpecDropMinDepth;
     const float maxDrop = specDropWeight * sum;
     for (uint32_t slot = 0; slot < topK; ++slot) {
@@ -649,13 +653,18 @@ bool ExpertStore::Impl::dropSpeculative(uint32_t index, uint32_t rows, const Spe
   if (!anyDropped) return false;
 
   for (uint32_t row = 0; row < activeRows; ++row) {
-    if (specRowKeptCount[row] == topK) continue;
+    if (specRowDepth[row] < kSpecDropMinDepth) continue;
     const uint64_t base = uint64_t{row} * stride;
+    bool rowDropped = false;
     float keptSum = 0.0f;
     for (uint32_t slot = 0; slot < topK; ++slot) {
       const uint32_t expert = selected[base + slot];
-      if (expert >= shape.experts || !specDropped[expert]) keptSum += weights[base + slot];
+      if (expert < shape.experts && specDropped[expert])
+        rowDropped = true;
+      else
+        keptSum += weights[base + slot];
     }
+    if (!rowDropped) continue;
     const float scale = specRowOrigSum[row] / keptSum;
     for (uint32_t slot = 0; slot < topK; ++slot) {
       const uint32_t expert = selected[base + slot];
