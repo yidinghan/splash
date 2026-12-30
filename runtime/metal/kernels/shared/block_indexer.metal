@@ -44,49 +44,49 @@ inline device bfloat *indexer_block_key(device const SplashKvPage *index_table, 
          (ulong(index) * kPageBlocks + block % kPageBlocks) * kDimension;
 }
 
-// One value per thread; the inverse RMS of all kDimension.
-inline float indexer_rms_scale(float value, threadgroup float *scratch, uint lane, uint sg) {
-  const float sum = simd_sum(value * value);
-  if (lane == 0) scratch[sg] = sum;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float total = 0.0f;
-  for (uint g = 0; g < kDimension / 32; ++g) total += scratch[g];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  return rsqrt(total / kDimension + kRmsEpsilon);
+// Rotates only the first 2 * kPairs dimensions, held as pairs (i, i + kPairs) in simdgroup 0's registers.
+static_assert(kDimension % 64 == 0 && kPairs == 32, "paired indexer rows hold one rotated pair per lane of simdgroup 0");
+
+inline void indexer_rotate_store(float first_value, float second_value, float cosine, float sine,
+                                 device bfloat *out, uint first_dim, uint second_dim, bool rotate) {
+#pragma clang fp reassociate(off)
+  float first_result = first_value, second_result = second_value;
+  if (rotate) {
+    first_result = first_value * cosine - second_value * sine;
+    second_result = second_value * cosine + first_value * sine;
+  }
+  out[first_dim] = bfloat(first_result);
+  out[second_dim] = bfloat(second_result);
 }
 
-// Rotates only the first 2 * kPairs dimensions, as the attention does.
-template <class Table>
-inline void indexer_rotate_store(float value, threadgroup float *rotated, Table cosine,
-                                 Table sine, device bfloat *out, uint tid) {
-  rotated[tid] = value;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float result = value;
-  if (tid < kPairs) result = value * cosine[tid] - rotated[tid + kPairs] * sine[tid];
-  else if (tid < 2 * kPairs) result = value * cosine[tid - kPairs] + rotated[tid - kPairs] * sine[tid - kPairs];
-  out[tid] = bfloat(result);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
-// One threadgroup per (row, head, sequence); head == kHeads stores the raw key instead.
+// One threadgroup of kDimension / 2 threads per (row, head, sequence); head == kHeads stores the raw key instead.
 inline void indexer_project_row(device const float *query, device const float *key, device const float *query_norm,
                                 device const float *rope_cos, device const float *rope_sin, device bfloat *queries,
                                 device bfloat *keys, device const SplashLaneRows *layout, uint sequences,
-                                uint command_rows, uint3 group, threadgroup float *scratch,
-                                threadgroup float *rotated, uint tid, uint lane, uint sg) {
+                                uint command_rows, uint3 group, threadgroup float *scratch, uint lane, uint sg) {
+#pragma clang fp reassociate(off)
   const uint head = group.y;
   if (!indexer_lane(group.z, sequences)) return;
   const SplashLaneRows rows = layout[group.z];
   if (group.x >= rows.rows || ulong(rows.first) + rows.rows > command_rows) return;
   const ulong row = ulong(rows.first) + group.x;
+  const uint first_dim = sg * 64 + lane, second_dim = first_dim + 32;
   if (head == kHeads) {
-    keys[row * kDimension + tid] = bfloat(key[row * kDimension + tid]);
+    keys[row * kDimension + first_dim] = bfloat(key[row * kDimension + first_dim]);
+    keys[row * kDimension + second_dim] = bfloat(key[row * kDimension + second_dim]);
     return;
   }
-  const float value = query[(row * kHeads + head) * kDimension + tid];
-  const float scale = indexer_rms_scale(value, scratch, lane, sg);
-  indexer_rotate_store(value * scale * query_norm[tid], rotated, rope_cos + row * kPairs, rope_sin + row * kPairs,
-                       queries + (row * kHeads + head) * kDimension, tid);
+  const ulong base = (row * kHeads + head) * kDimension;
+  const float first_value = query[base + first_dim], second_value = query[base + second_dim];
+  const float scale = rms_inverse_of_pair<kDimension / 32>(
+      first_value * first_value, second_value * second_value, kDimension, scratch, lane, sg * 2, sg * 2 + 1);
+  const bool rotate = sg == 0;
+  const float cosine = rotate ? rope_cos[row * kPairs + lane] : 0.0f;
+  const float sine = rotate ? rope_sin[row * kPairs + lane] : 0.0f;
+  // Multiply value by weight before scale so the two-element path keeps the single-element fast-math order.
+  indexer_rotate_store((first_value * query_norm[first_dim]) * scale,
+                       (second_value * query_norm[second_dim]) * scale,
+                       cosine, sine, queries + base, first_dim, second_dim, rotate);
 }
 
 kernel void block_indexer_project(device const float *query [[buffer(0)]],
@@ -99,13 +99,11 @@ kernel void block_indexer_project(device const float *query [[buffer(0)]],
                                   device const SplashLaneRows *layout [[buffer(7)]],
                                   constant BlockIndexerProjectParams &p [[buffer(8)]],
                                   uint3 group [[threadgroup_position_in_grid]],
-                                  uint tid [[thread_index_in_threadgroup]],
                                   uint lane [[thread_index_in_simdgroup]],
                                   uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float scratch[kDimension / 32];
-  threadgroup float rotated[kDimension];
   indexer_project_row(query, key, query_norm, rope_cos, rope_sin, queries, keys, layout, p.sequences, p.rows, group,
-                      scratch, rotated, tid, lane, sg);
+                      scratch, lane, sg);
 }
 
 // For dense steps, which need no queries.
@@ -114,29 +112,35 @@ kernel void block_indexer_project_keys(device const float *key [[buffer(0)]],
                                        device const SplashLaneRows *layout [[buffer(2)]],
                                        constant BlockIndexerProjectParams &p [[buffer(3)]],
                                        uint2 group [[threadgroup_position_in_grid]],
-                                       uint tid [[thread_index_in_threadgroup]]) {
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]]) {
   if (!indexer_lane(group.y, p.sequences)) return;
   const SplashLaneRows rows = layout[group.y];
   if (group.x >= rows.rows || ulong(rows.first) + rows.rows > p.rows) return;
   const ulong row = ulong(rows.first) + group.x;
-  keys[row * kDimension + tid] = bfloat(key[row * kDimension + tid]);
+  const uint first_dim = sg * 64 + lane, second_dim = first_dim + 32;
+  keys[row * kDimension + first_dim] = bfloat(key[row * kDimension + first_dim]);
+  keys[row * kDimension + second_dim] = bfloat(key[row * kDimension + second_dim]);
 }
 
 // Stores the tokens' mean, normalized and rotated to the position of the block's first token.
-inline void indexer_pool_store(float sum, BlockIndexerBlock block, device const float *key_norm,
-                               device const float *inverse_frequencies, float rope_scale, device bfloat *out,
-                               threadgroup float *scratch, threadgroup float *rotated, threadgroup float *cosine,
-                               threadgroup float *sine, uint tid, uint lane, uint sg) {
-  if (tid < kPairs) {
-    const float2 rope =
-        target_rope_pair(uint3(block.rope[0], block.rope[1], block.rope[2]), inverse_frequencies, tid, rope_scale);
-    cosine[tid] = rope.x;
-    sine[tid] = rope.y;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float mean = sum / kBlock;
-  const float scale = indexer_rms_scale(mean, scratch, lane, sg);
-  indexer_rotate_store(mean * scale * key_norm[tid], rotated, cosine, sine, out, tid);
+inline void indexer_pool_store(float first_sum, float second_sum, BlockIndexerBlock block,
+                               device const float *key_norm, device const float *inverse_frequencies,
+                               float rope_scale, device bfloat *out, threadgroup float *scratch,
+                               uint lane, uint sg) {
+#pragma clang fp reassociate(off)
+  const uint first_dim = sg * 64 + lane, second_dim = first_dim + 32;
+  const float first_mean = first_sum / kBlock, second_mean = second_sum / kBlock;
+  const float scale = rms_inverse_of_pair<kDimension / 32>(
+      first_mean * first_mean, second_mean * second_mean, kDimension, scratch, lane, sg * 2, sg * 2 + 1);
+  const bool rotate = sg == 0;
+  const float2 rope =
+      rotate ? target_rope_pair(uint3(block.rope[0], block.rope[1], block.rope[2]), inverse_frequencies, lane,
+                                rope_scale)
+             : float2(0.0f);
+  indexer_rotate_store((first_mean * key_norm[first_dim]) * scale,
+                       (second_mean * key_norm[second_dim]) * scale,
+                       rope.x, rope.y, out, first_dim, second_dim, rotate);
 }
 
 // Tokens before the sequence's first row come from its pending keys.
@@ -148,23 +152,23 @@ kernel void block_indexer_pool(device const BlockIndexerBlock *blocks [[buffer(0
                                device const SplashKvPage *index_table [[buffer(5)]],
                                constant BlockIndexerSequenceParams &p [[buffer(6)]],
                                uint index [[threadgroup_position_in_grid]],
-                               uint tid [[thread_index_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]],
                                uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float scratch[kDimension / 32];
-  threadgroup float rotated[kDimension];
-  threadgroup float cosine[kPairs], sine[kPairs];
   if (index >= p.blocks) return;
   const BlockIndexerBlock block = blocks[index];
   const uint first = p.first_position;
-  float sum = 0.0f;
+  const uint first_dim = sg * 64 + lane, second_dim = first_dim + 32;
+  float first_sum = 0.0f, second_sum = 0.0f;
   for (uint t = 0; t < kBlock; ++t) {
     const uint position = block.position + t;
-    sum += float(position >= first ? keys[ulong(position - first) * kDimension + tid] : pending[t * kDimension + tid]);
+    device const bfloat *source =
+        position >= first ? keys + ulong(position - first) * kDimension : pending + t * kDimension;
+    first_sum += float(source[first_dim]);
+    second_sum += float(source[second_dim]);
   }
-  indexer_pool_store(sum, block, key_norm, inverse_frequencies, p.rope_scale,
-                     indexer_block_key(index_table, p.index_offset, block.position / kBlock), scratch, rotated,
-                     cosine, sine, tid, lane, sg);
+  indexer_pool_store(first_sum, second_sum, block, key_norm, inverse_frequencies, p.rope_scale,
+                     indexer_block_key(index_table, p.index_offset, block.position / kBlock), scratch, lane, sg);
 }
 
 // Only a row that ends a block pools it, along its own path; tokens before the anchor come from the lane's pending
@@ -175,8 +179,7 @@ inline void indexer_pool_tree_row(device const BlockIndexerBlock *blocks, device
                                   constant ulong *lanes, device const float *key_norm,
                                   device const float *inverse_frequencies, device bfloat *block_keys,
                                   constant BlockIndexerTreeParams &p, uint row, uint batch, threadgroup float *scratch,
-                                  threadgroup float *rotated, threadgroup float *cosine, threadgroup float *sine,
-                                  uint tid, uint lane, uint sg) {
+                                  uint lane, uint sg) {
   if (!indexer_lane(batch, p.lanes)) return;
   const SplashLaneRows rows = lane_rows[batch];
   if (row >= rows.rows) return;
@@ -192,13 +195,21 @@ inline void indexer_pool_tree_row(device const BlockIndexerBlock *blocks, device
     path[t] = at;
     if (block.position + t > anchor) at = tree[rows.first + at].parent;
   }
-  float sum = 0.0f;
-  for (uint t = 0; t < kBlock; ++t)
-    sum += float(block.position + t >= anchor ? bfloat(keys[(ulong(rows.first) + path[t]) * kDimension + tid])
-                                              : pending[t * kDimension + tid]);
-  indexer_pool_store(sum, block, key_norm, inverse_frequencies, p.rope_scale,
-                     block_keys + (ulong(rows.first) + row) * kDimension, scratch, rotated, cosine, sine, tid, lane,
-                     sg);
+  const uint first_dim = sg * 64 + lane, second_dim = first_dim + 32;
+  float first_sum = 0.0f, second_sum = 0.0f;
+  for (uint t = 0; t < kBlock; ++t) {
+    if (block.position + t >= anchor) {
+      device const Key *source = keys + (ulong(rows.first) + path[t]) * kDimension;
+      first_sum += float(bfloat(source[first_dim]));
+      second_sum += float(bfloat(source[second_dim]));
+    } else {
+      device const bfloat *source = pending + t * kDimension;
+      first_sum += float(source[first_dim]);
+      second_sum += float(source[second_dim]);
+    }
+  }
+  indexer_pool_store(first_sum, second_sum, block, key_norm, inverse_frequencies, p.rope_scale,
+                     block_keys + (ulong(rows.first) + row) * kDimension, scratch, lane, sg);
 }
 
 kernel void block_indexer_pool_tree(device const BlockIndexerBlock *blocks [[buffer(0)]],
@@ -211,14 +222,11 @@ kernel void block_indexer_pool_tree(device const BlockIndexerBlock *blocks [[buf
                                     constant BlockIndexerTreeParams &p [[buffer(7)]],
                                     constant ulong *lanes [[buffer(8)]],
                                     uint2 group [[threadgroup_position_in_grid]],
-                                    uint tid [[thread_index_in_threadgroup]],
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float scratch[kDimension / 32];
-  threadgroup float rotated[kDimension];
-  threadgroup float cosine[kPairs], sine[kPairs];
   indexer_pool_tree_row(blocks, keys, tree, lane_rows, lanes, key_norm, inverse_frequencies, block_keys, p, group.x,
-                        group.y, scratch, rotated, cosine, sine, tid, lane, sg);
+                        group.y, scratch, lane, sg);
 }
 
 // The pool rounds the fp32 keys itself, so it waits for no other threadgroup.
@@ -238,19 +246,16 @@ kernel void block_indexer_project_pool_tree(device const float *query [[buffer(0
                                             constant BlockIndexerTreeProjectParams &p [[buffer(13)]],
                                             constant ulong *lanes [[buffer(14)]],
                                             uint3 group [[threadgroup_position_in_grid]],
-                                            uint tid [[thread_index_in_threadgroup]],
                                             uint lane [[thread_index_in_simdgroup]],
                                             uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float scratch[kDimension / 32];
-  threadgroup float rotated[kDimension];
-  threadgroup float cosine[kPairs], sine[kPairs];
   if (group.y <= kHeads) {
     indexer_project_row(query, key, query_norm, rope_cos, rope_sin, queries, keys, lane_rows, p.tree.lanes, p.rows,
-                        group, scratch, rotated, tid, lane, sg);
+                        group, scratch, lane, sg);
     return;
   }
   indexer_pool_tree_row(blocks, key, tree, lane_rows, lanes, key_norm, inverse_frequencies, block_keys, p.tree,
-                        group.x, group.z, scratch, rotated, cosine, sine, tid, lane, sg);
+                        group.x, group.z, scratch, lane, sg);
 }
 
 // The keys of the block left open at `end`, zero from there on; rows[s] is the key row of the block's slot s.

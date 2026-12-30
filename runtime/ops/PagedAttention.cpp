@@ -543,7 +543,7 @@ void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffe
                                     std::string(kernel.suffix) + (variant.rotated ? "" : "_nope")),
                          kernel, queryNorm, keyNorm, layout.headDimension),
             std::move(bindings), everyRow(sequences, command, rows, layer),
-            rowGroups(queryHeads + layout.kvHeads, command, sequences.size()), {layout.headDimension, 1, 1});
+            rowGroups(queryHeads + layout.kvHeads, command, sequences.size()), {layout.headDimension / 2, 1, 1});
   graph.addresses(pageTables);
 }
 

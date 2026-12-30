@@ -1275,7 +1275,7 @@ void checkProjection(metal::MetalBackend &backend, kv::Format format, bool rotat
                              std::string(kFamily.suffix) + (rotated ? "" : "_nope") + std::string(kFamily.norms) +
                              (float32 ? "_f32" : "");
   require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == kernel &&
-              graph.dispatches()[0].threadsPerThreadgroup.x == kHeadDimension &&
+              graph.dispatches()[0].threadsPerThreadgroup.x == kHeadDimension / 2 &&
               graph.dispatches()[0].buffers.size() == (rotated ? 7U : 5U) &&
               graph.dispatches()[0].addresses.buffers->size() == lanes,
           "the projection runs another kernel or binds tables it does not read");

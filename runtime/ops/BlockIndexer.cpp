@@ -88,7 +88,7 @@ void BlockIndexer::addProject(metal::CommandGraph &graph, metal::MetalBuffer que
             {std::move(query), std::move(key), queryNorm.buffer, std::move(ropeCos), std::move(ropeSin),
              std::move(queries), std::move(keys), std::move(layout)},
             BlockIndexerProjectParams{.sequences = rows.sequences, .rows = rows.rows},
-            {rows.bound, BLOCK_INDEXER_HEADS + 1, rows.sequences}, {BLOCK_INDEXER_DIMENSION, 1, 1});
+            {rows.bound, BLOCK_INDEXER_HEADS + 1, rows.sequences}, {BLOCK_INDEXER_DIMENSION / 2, 1, 1});
 }
 
 void BlockIndexer::addProjectKeys(metal::CommandGraph &graph, metal::MetalBuffer key, metal::MetalBuffer keys,
@@ -100,7 +100,7 @@ void BlockIndexer::addProjectKeys(metal::CommandGraph &graph, metal::MetalBuffer
   requireBytes(layout, uint64_t{rows.sequences} * sizeof(SplashLaneRows), "indexer layout");
   graph.add("block_indexer_project_keys", {std::move(key), std::move(keys), std::move(layout)},
             BlockIndexerProjectParams{.sequences = rows.sequences, .rows = rows.rows},
-            {rows.bound, rows.sequences, 1}, {BLOCK_INDEXER_DIMENSION, 1, 1});
+            {rows.bound, rows.sequences, 1}, {BLOCK_INDEXER_DIMENSION / 2, 1, 1});
 }
 
 void BlockIndexer::addPool(metal::CommandGraph &graph, const IndexerSequenceBlocks &blocks,
@@ -122,7 +122,7 @@ void BlockIndexer::addPool(metal::CommandGraph &graph, const IndexerSequenceBloc
   graph.add("block_indexer_pool",
             {blocks.records, blocks.keys, blocks.pending, keyNorm.buffer, std::move(inverseFrequencies),
              sequence.indexTable},
-            params, {blocks.count, 1, 1}, {BLOCK_INDEXER_DIMENSION, 1, 1});
+            params, {blocks.count, 1, 1}, {BLOCK_INDEXER_DIMENSION / 2, 1, 1});
 }
 
 void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer scores,
@@ -216,7 +216,7 @@ void BlockIndexer::addTreePool(metal::CommandGraph &graph, const IndexerBlocks &
   graph.add("block_indexer_pool_tree",
             {blocks.records, blocks.keys, rows.tree, rows.laneRows, keyNorm.buffer, std::move(inverseFrequencies),
              std::move(blockKeys)},
-            params, {rows.laneCap, params.lanes, 1}, {BLOCK_INDEXER_DIMENSION, 1, 1});
+            params, {rows.laneCap, params.lanes, 1}, {BLOCK_INDEXER_DIMENSION / 2, 1, 1});
   graph.addresses(blocks.states);
 }
 
@@ -235,7 +235,7 @@ void BlockIndexer::addTreeProjectPool(metal::CommandGraph &graph, metal::MetalBu
              std::move(queries), blocks.keys, rows.laneRows, blocks.records, rows.tree, keyNorm.buffer,
              std::move(inverseFrequencies), std::move(blockKeys)},
             BlockIndexerTreeProjectParams{.tree = tree, .rows = rows.rows},
-            {rows.laneCap, BLOCK_INDEXER_HEADS + 2, tree.lanes}, {BLOCK_INDEXER_DIMENSION, 1, 1});
+            {rows.laneCap, BLOCK_INDEXER_HEADS + 2, tree.lanes}, {BLOCK_INDEXER_DIMENSION / 2, 1, 1});
   graph.addresses(blocks.states);
 }
 

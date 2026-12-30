@@ -21,12 +21,11 @@
       uint lane [[thread_index_in_simdgroup]],                                                               \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                                                  \
     threadgroup float reductions[HeadDim / 32];                                                              \
-    threadgroup bfloat normalized[HeadDim];                                                                  \
-    SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                              \
+    SPLASH_STORE_MAXIMA_##CacheElement(HeadDim / 2)                                                          \
     full_qkv_storage_phase<QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, CacheElement, __VA_ARGS__>(       \
         qkv, q_norm, k_norm, rope_cos, rope_sin, queries,                                                    \
         splash_attention_page_table(page_tables, params, group.z), layout, params,                           \
-        reductions, normalized, maxima, group, thread_index, lane, simd_group);                              \
+        reductions, maxima, group, thread_index, lane, simd_group);                                          \
   }
 
 #define ATTENTION_QKV_NOPE(Name, QHeads, KHeads, HeadDim, Gated, W, CacheElement, ...)                         \
@@ -43,12 +42,11 @@
       uint lane [[thread_index_in_simdgroup]],                                                               \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                                                  \
     threadgroup float reductions[HeadDim / 32];                                                              \
-    threadgroup bfloat normalized[HeadDim];                                                                  \
-    SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                              \
+    SPLASH_STORE_MAXIMA_##CacheElement(HeadDim / 2)                                                          \
     full_qkv_storage_phase<QHeads, KHeads, HeadDim, 0, Gated, W, CacheElement, __VA_ARGS__>(                 \
         qkv, q_norm, k_norm, nullptr, nullptr, queries,                                                      \
         splash_attention_page_table(page_tables, params, group.z), layout, params,                           \
-        reductions, normalized, maxima, group, thread_index, lane, simd_group);                              \
+        reductions, maxima, group, thread_index, lane, simd_group);                                          \
   }
 #define ATTENTION_QKV_FORMATS(Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, ...)                      \
   ATTENTION_QKV(attention_q8_qkv##Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, int8_t,               \

@@ -32,6 +32,26 @@ inline float rms_inverse_of_sums(float sum, uint width, threadgroup float *reduc
   return reductions[0];
 }
 
+// Two dimensions per thread across Simdgroups / 2 simdgroups, keeping the
+// Simdgroups reduction order of rms_inverse_of_sums with one barrier.
+template <ushort Simdgroups, class Epsilon = RmsEpsilon>
+inline float rms_inverse_of_pair(float first_square, float second_square, uint width,
+                                 threadgroup float *reductions, uint lane, uint first_group,
+                                 uint second_group) {
+#pragma clang fp reassociate(off)
+  const float first_sum = simd_sum(first_square);
+  const float second_sum = simd_sum(second_square);
+  if (lane == 0) {
+    reductions[first_group] = first_sum;
+    reductions[second_group] = second_sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+  for (uint i = 0; i < Simdgroups; ++i)
+    total += reductions[i];
+  return rsqrt(total / width + Epsilon::value);
+}
+
 // A thread's columns thread_index + 256 i, in order.
 template <class Row>
 inline float row_squares(Row row, uint width, uint thread_index) {
