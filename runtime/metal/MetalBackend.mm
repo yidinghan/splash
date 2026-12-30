@@ -420,6 +420,8 @@ struct MetalAllocation {
     uint64_t declaredIn[2] = {};
     // A hint into the submitting thread's current list of owners.
     size_t ownerIndex = 0;
+    // The stamp of the last PreparedTable that listed this allocation; the submitting thread's alone.
+    uint64_t tableStamp = 0;
 
     void attach(id<MTLBuffer> allocated) {
         buffer = allocated;
@@ -1086,14 +1088,19 @@ struct MetalBackend::Impl {
         std::vector<const MetalBuffer::Impl *> reaching;
     };
 
+    struct CachedPipeline {
+        __strong id<MTLComputePipelineState> state = nil;
+        uint64_t maxTotalThreads = 0;
+    };
+
     struct PreparedDispatch {
         const ComputeDispatch *source = nullptr;
         MTLSize groups{};
         MTLSize threads{};
         uint64_t threadCount = 0;
-        // The argument table entries its buffers take, one bit each.
-        uint32_t bufferIndices = 0;
-        __strong id<MTLComputePipelineState> pipeline = nil;
+        // Borrowed from `pipelines`, which retains every pipeline for the backend's lifetime.
+        __unsafe_unretained id<MTLComputePipelineState> pipeline = nil;
+        uint64_t maxTotalThreads = 0;
         // Among its command's tables, or kNoTable.
         static constexpr size_t kNoTable = SIZE_MAX;
         size_t table = kNoTable;
@@ -1209,6 +1216,9 @@ struct MetalBackend::Impl {
     };
 
     EncoderStamps encoderStamps;
+    // Reused across prepare() calls to deduplicate address tables in O(1); the submitting thread's alone.
+    std::unordered_map<const std::vector<MetalBuffer> *, size_t> tableLookup;
+    uint64_t nextTableStamp = 0;
 
     std::function<void(uint64_t)> operationGuard;
 
@@ -1317,7 +1327,7 @@ struct MetalBackend::Impl {
     std::shared_ptr<Residency> residency;
     __strong id<MTLLibrary> library = nil;
     // Looked up for every dispatch, so a hit allocates nothing. The submitting thread's alone.
-    std::unordered_map<PipelineKey, id<MTLComputePipelineState>,
+    std::unordered_map<PipelineKey, CachedPipeline,
                        PipelineKeyHash, PipelineKeyEqual>
         pipelines;
     std::atomic<bool> serving{false};
@@ -1371,23 +1381,38 @@ struct MetalBackend::Impl {
     // Creates the missing pipelines together and caches them before it throws the first failure in dispatch order.
     void resolvePipelines(std::span<PreparedDispatch> dispatches) {
         std::vector<PipelineKeyView> missing;
+        PipelineKeyView lastKey{};
+        const CachedPipeline *lastEntry = nullptr;
         for (PreparedDispatch &item : dispatches) {
             const PipelineKeyView key{item.source->pipelineName, item.source->constants};
             if (key.name.empty()) throw MetalBackendError("Metal pipeline name must not be empty");
-            if (const auto cached = pipelines.find(key); cached != pipelines.end())
-                item.pipeline = cached->second;
-            else if (std::ranges::none_of(missing, [&](PipelineKeyView known) { return PipelineKeyEqual{}(known, key); }))
+            if (lastEntry && PipelineKeyEqual{}(lastKey, key)) {
+                item.pipeline = lastEntry->state;
+                item.maxTotalThreads = lastEntry->maxTotalThreads;
+                continue;
+            }
+            if (const auto cached = pipelines.find(key); cached != pipelines.end()) {
+                lastKey = key;
+                lastEntry = &cached->second;
+                item.pipeline = lastEntry->state;
+                item.maxTotalThreads = lastEntry->maxTotalThreads;
+            } else if (std::ranges::none_of(missing,
+                                            [&](PipelineKeyView known) { return PipelineKeyEqual{}(known, key); })) {
                 missing.push_back(key);
+            }
         }
         if (!missing.empty()) {
             createPipelines(missing);
             for (PreparedDispatch &item : dispatches)
-                if (!item.pipeline)
-                    item.pipeline =
+                if (!item.pipeline) {
+                    const CachedPipeline &found =
                         pipelines.find(PipelineKeyView{item.source->pipelineName, item.source->constants})->second;
+                    item.pipeline = found.state;
+                    item.maxTotalThreads = found.maxTotalThreads;
+                }
         }
         for (const PreparedDispatch &item : dispatches)
-            if (item.threadCount > item.pipeline.maxTotalThreadsPerThreadgroup)
+            if (item.threadCount > item.maxTotalThreads)
                 throw MetalBackendError("threadsPerThreadgroup exceeds pipeline capability");
     }
 
@@ -1425,8 +1450,9 @@ struct MetalBackend::Impl {
         for (size_t index = 0; index < keys.size(); ++index) {
             if (!creations[index].pipeline) continue;
             const PipelineKeyView key = keys[index];
+            const uint64_t maxThreads = creations[index].pipeline.maxTotalThreadsPerThreadgroup;
             pipelines.emplace(PipelineKey{std::string(key.name), {key.constants.begin(), key.constants.end()}},
-                              creations[index].pipeline);
+                              CachedPipeline{creations[index].pipeline, maxThreads});
             noteCreated(key.name, key.constants, creations[index].milliseconds);
         }
         sampleDeviceMemory();
@@ -1495,8 +1521,7 @@ struct MetalBackend::Impl {
         }
         PreparedCommand command;
         command.dispatches.reserve(dispatches.size());
-        // A command has at most a table per dispatch.
-        command.tables.reserve(dispatches.size());
+        if (!tableLookup.empty()) tableLookup.clear();
         // The index may be from an earlier command, even one whose preparation failed.
         const auto retain = [&](const std::shared_ptr<MetalAllocation> &allocation) {
             auto &owners = command.retainedAllocations;
@@ -1543,7 +1568,6 @@ struct MetalBackend::Impl {
                 requireBuffer(binding.buffer, dispatch, runs, "binds", "index", binding.index);
                 claim(binding.index);
                 retain(binding.buffer.impl_->allocation);
-                item.bufferIndices |= uint32_t{1} << binding.index;
                 if (writes) requireApart(*binding.buffer.impl_, *writes, dispatch);
             }
             for (const BytesBinding &binding : dispatch.bytes) {
@@ -1560,20 +1584,23 @@ struct MetalBackend::Impl {
                             << " addresses; a table holds 1 to " << kBytesArgumentLimit / sizeof(uint64_t);
                     throw MetalBackendError(message.str());
                 }
-                const auto known = std::ranges::find(command.tables, source, &PreparedTable::source);
-                item.table = static_cast<size_t>(known - command.tables.begin());
-                if (known == command.tables.end()) {
+                const auto [it, inserted] = tableLookup.emplace(source, command.tables.size());
+                item.table = it->second;
+                if (inserted) {
                     PreparedTable &table = command.tables.emplace_back();
                     table.source = source;
                     table.addresses.reserve(source->size());
+                    const uint64_t stamp = ++nextTableStamp;
                     for (size_t entry = 0; entry < source->size(); ++entry) {
                         const MetalBuffer &buffer = (*source)[entry];
                         requireBuffer(buffer, dispatch, true, "reaches", "address", entry);
                         retain(buffer.impl_->allocation);
                         MetalAllocation *allocation = buffer.impl_->allocation.get();
                         table.addresses.push_back(allocation->buffer.gpuAddress + buffer.impl_->offsetBytes);
-                        if (std::ranges::find(table.allocations, allocation) == table.allocations.end())
+                        if (allocation->tableStamp != stamp) {
+                            allocation->tableStamp = stamp;
                             table.allocations.push_back(allocation);
+                        }
                         if (!allocation->reaches.empty()) table.reaching.push_back(buffer.impl_.get());
                     }
                 }
@@ -1724,14 +1751,25 @@ struct MetalBackend::Impl {
         // Leaves in `command` the last buffer the part's steps add, with its encoding ended.
         void encode(const PreparedCommand &part, std::span<const EventStep> events) {
             EncoderResidency encoderResidency(impl.encoderStamps, part.tables);
-            const bool overlaps = std::ranges::any_of(
-                part.dispatches, [](const PreparedDispatch &item) { return item.source->beside; });
+            bool encoderOverlaps = false;
             for (size_t index = 0; index < part.dispatches.size(); ++index) {
                 encodeSteps(events, index);
                 if (!encoder) {
-                    encoder = newEncoder(command, overlaps);
+                    // Scope concurrent encoders to the current event-free segment so serial segments pay no barriers.
+                    size_t segmentEnd = part.dispatches.size();
+                    if (join.next && join.at > index) segmentEnd = std::min(segmentEnd, join.at);
+                    if (!events.empty() && events.front().before > index)
+                        segmentEnd = std::min(segmentEnd, events.front().before);
+                    encoderOverlaps = false;
+                    for (size_t probe = index + 1; probe < segmentEnd; ++probe) {
+                        if (part.dispatches[probe].source->beside) {
+                            encoderOverlaps = true;
+                            break;
+                        }
+                    }
+                    encoder = newEncoder(command, encoderOverlaps);
                     encoderResidency.begin(encoder);
-                } else if (overlaps && !part.dispatches[index].source->beside) {
+                } else if (encoderOverlaps && !part.dispatches[index].source->beside) {
                     [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 }
                 encodeDispatch(part.dispatches[index], part.tables, encoderResidency);
@@ -1867,6 +1905,8 @@ struct MetalBackend::Impl {
         void endEncoding() {
             [encoder endEncoding];
             encoder = nil;
+            boundPipeline = nil;
+            boundMask = 0;
         }
 
         void handOn(id<MTLCommandBuffer> buffer) {
@@ -1968,31 +2008,47 @@ struct MetalBackend::Impl {
         void encodeDispatch(const PreparedDispatch &item, std::span<const PreparedTable> tables,
                             EncoderResidency &encoderResidency) {
             const ComputeDispatch &dispatch = *item.source;
-            [encoder setComputePipelineState:item.pipeline];
+            if (boundPipeline != item.pipeline) {
+                [encoder setComputePipelineState:item.pipeline];
+                boundPipeline = item.pipeline;
+            }
             // By argument table entry. The ticket and the dispatches keep the buffers alive.
-            __unsafe_unretained id<MTLBuffer> buffers[kBufferArgumentEntries];
-            NSUInteger offsets[kBufferArgumentEntries];
+            uint32_t dirty = 0;
             for (const BufferBinding &binding : dispatch.buffers) {
                 const MetalBuffer::Impl &buffer = *binding.buffer.impl_;
-                buffers[binding.index] = buffer.allocation->buffer;
-                offsets[binding.index] = buffer.offsetBytes;
-                encoderResidency.reach(*buffer.allocation, buffer.offsetBytes, buffer.lengthBytes);
+                const uint32_t index = binding.index;
+                const uint32_t bit = uint32_t{1} << index;
+                id<MTLBuffer> native = buffer.allocation->buffer;
+                const NSUInteger offset = buffer.offsetBytes;
+                if (!(boundMask & bit) || boundBuffers[index] != native || boundOffsets[index] != offset) {
+                    boundBuffers[index] = native;
+                    boundOffsets[index] = offset;
+                    boundMask |= bit;
+                    dirty |= bit;
+                }
+                if (!buffer.allocation->reaches.empty())
+                    encoderResidency.reach(*buffer.allocation, offset, buffer.lengthBytes);
             }
-            // One call per run of consecutive entries.
-            for (uint32_t unbound = item.bufferIndices; unbound;) {
+            // One call per run of consecutive dirty entries.
+            for (uint32_t unbound = dirty; unbound;) {
                 const uint32_t first = std::countr_zero(unbound);
                 const uint32_t count = std::countr_one(unbound >> first);
-                [encoder setBuffers:buffers + first offsets:offsets + first withRange:NSMakeRange(first, count)];
+                [encoder setBuffers:boundBuffers + first
+                            offsets:boundOffsets + first
+                          withRange:NSMakeRange(first, count)];
                 unbound &= ~(((uint32_t{1} << count) - 1) << first);
             }
-            for (const BytesBinding &binding : dispatch.bytes)
+            for (const BytesBinding &binding : dispatch.bytes) {
                 [encoder setBytes:binding.data length:binding.sizeBytes atIndex:binding.index];
+                boundMask &= ~(uint32_t{1} << binding.index);
+            }
             if (item.table != PreparedDispatch::kNoTable) {
                 encoderResidency.listed(item.table, dispatch.addresses.writes);
                 const PreparedTable &table = tables[item.table];
                 [encoder setBytes:table.addresses.data()
                            length:table.addresses.size() * sizeof(uint64_t)
                           atIndex:dispatch.addresses.index];
+                boundMask &= ~(uint32_t{1} << dispatch.addresses.index);
             }
             const IndirectGrid &grid = dispatch.indirectThreadgroups;
             if (grid.buffer) {
@@ -2008,6 +2064,10 @@ struct MetalBackend::Impl {
         __strong id<MTLCommandBuffer> command = nil;
         std::vector<id<MTLCommandBuffer>> leading;
         __strong id<MTLComputeCommandEncoder> encoder = nil;
+        __unsafe_unretained id<MTLComputePipelineState> boundPipeline = nil;
+        __unsafe_unretained id<MTLBuffer> boundBuffers[kBufferArgumentEntries]{};
+        NSUInteger boundOffsets[kBufferArgumentEntries]{};
+        uint32_t boundMask = 0;
         HostStepJoin join;
         size_t dispatchCount = 0;
     };

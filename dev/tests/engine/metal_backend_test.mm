@@ -1663,6 +1663,31 @@ void bindingRunsKeepOffsets(MetalBackend &backend) {
         require(out[word] == (word < 4 ? 0 : 98 + word),
                 "a run of bindings lost a buffer's entry or offset");
     }
+
+    // Differential encoder binding must re-bind a slot overwritten by setBytes or moved to another view offset.
+    std::fill_n(out, kWords, 0u);
+    const uint32_t one = 1;
+    CommandGraph diff;
+    // Dispatch 0: slot 0 = source[0..4), slot 1 = destination[0..4), slot 2 = bytes(count).
+    diff.add("test_copy_u32", {backend.view(source, 0, 4 * sizeof(uint32_t)),
+                               backend.view(destination, 0, 4 * sizeof(uint32_t))},
+             count, {1, 1, 1}, {count, 1, 1});
+    // Dispatch 1: slot 0 = destination[0..4), slot 1 = bytes(count) (overwrites slot 1!), slot 2 = bytes(one).
+    diff.add("test_add_u32", {backend.view(destination, 0, 4 * sizeof(uint32_t))}, count, {1, 1, 1}, {count, 1, 1});
+    diff.alsoBind(one);
+    // Dispatch 2: re-binds slot 0 with a new offset (source[4..8)) and restores slot 1 to destination[4..8) after setBytes.
+    diff.add("test_copy_u32", {backend.view(source, 4 * sizeof(uint32_t), 4 * sizeof(uint32_t)),
+                               backend.view(destination, 4 * sizeof(uint32_t), 4 * sizeof(uint32_t))},
+             count, {1, 1, 1}, {count, 1, 1});
+    // Dispatch 3: identical pipeline & slot 0 as Dispatch 1 (reuses slot 0 cleanly) after slot 0 changed offset.
+    diff.add("test_add_u32", {backend.view(destination, 4 * sizeof(uint32_t), 4 * sizeof(uint32_t))}, count,
+             {1, 1, 1}, {count, 1, 1});
+    diff.alsoBind(one);
+    (void)backend.submitCommandAsync(diff.command()).wait();
+    for (uint32_t word = 0; word < kWords; ++word) {
+        require(out[word] == 101 + word,
+                "differential binding dropped a slot after setBytes or an offset change");
+    }
 }
 
 // Two chains step by step, the largest dispatch of a step first, each step behind all of the last.
@@ -1720,6 +1745,22 @@ void pairedChainsKeepTheirOrder(MetalBackend &backend) {
     stepped.overlap();
     rejects([&] { stepped.pair([&] { stepped.host([] {}); }, [&] { add(stepped, left, kWords); }); },
             "paired chains add dispatches only", "a paired chain took an event step");
+    // Per-segment overlap: a serial segment before a host step and an overlapping segment after it both keep order.
+    const MetalBuffer segA = words(), segB = words();
+    CommandGraph segmented;
+    segmented.overlap();
+    add(segmented, segA, kWords);
+    add(segmented, segA, kWords);
+    segmented.host([] {});
+    add(segmented, segA, kWords);
+    segmented.beside([&] { add(segmented, segB, kWords); });
+    add(segmented, segB, kWords);
+    (void)backend.submitCommandAsync(segmented.command()).wait();
+    const auto *segACount = static_cast<const uint32_t *>(segA.contents()),
+               *segBCount = static_cast<const uint32_t *>(segB.contents());
+    for (uint32_t word = 0; word < kWords; ++word)
+        require(segACount[word] == 3 && segBCount[word] == 2,
+                "per-segment overlap lost ordering across serial and concurrent encoder segments");
 }
 
 // At the grid's offset into a view; unaligned or past its buffer it is refused.
