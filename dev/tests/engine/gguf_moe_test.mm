@@ -1,4 +1,5 @@
 // ops::MoE and the fp32 projection of GGUF float tensors, against fp64 over GGML's dequantized weights.
+// `streamed` checks the interaction of streamed dispatches and routing without sweeping every weight format.
 // `chained-stress N` and `float-stress N` repeat a race's check, for runs under shader validation beside a GPU load, and
 // `repeat-stress N` every step of the expert passes, a wrong sum of which came once in some hundred runs.
 #include "MoeStep.hpp"
@@ -2245,7 +2246,7 @@ void streamedChained(MetalBackend &backend) {
   if (!kShape.gated()) return;
   struct Stream final : splash::ops::MoeExpertStream {
     void addLoad(CommandGraph &, std::span<const splash::ops::MoeLoadPart>, uint32_t,
-                 std::span<const std::function<void()>>) const override {}
+                 std::optional<uint32_t>, std::span<const std::function<void()>>) const override {}
     bool whole() const override { return false; }
   };
   std::mt19937 rng(283);
@@ -2642,9 +2643,10 @@ int main(int argc, const char *argv[]) {
     const bool stress = argc == 4 && std::string(argv[2]) == "float-stress";
     const bool chained = argc == 4 && std::string(argv[2]) == "chained-stress";
     const bool repeated = argc == 4 && std::string(argv[2]) == "repeat-stress";
-    if (argc != 2 && !stress && !chained && !repeated) {
+    const bool streamed = argc == 3 && std::string(argv[2]) == "streamed";
+    if (argc != 2 && !stress && !chained && !repeated && !streamed) {
       std::cerr << "usage: gguf-moe <production-and-test.metallib> "
-                   "[float-stress|chained-stress|repeat-stress <iterations>]\n";
+                   "[streamed | {float-stress|chained-stress|repeat-stress} <iterations>]\n";
       return 2;
     }
     try {
@@ -2668,6 +2670,11 @@ int main(int argc, const char *argv[]) {
       streamedChained(backend);
       sharedOutputScatter(backend);
       combineSharedSkippedRoutes(backend);
+      if (streamed) {
+        if (routePruning(backend)) return 1;
+        std::cout << "gguf_moe_test: streamed PASS\n";
+        return 0;
+      }
       // The float projections and routers do not depend on the routing.
       const bool floats = !kShape.selectionBias;
       const int failures = (floats ? floatProjection(backend) + bfloat16Weights(backend) +

@@ -2980,8 +2980,9 @@ void penaltyLifecycle() {
 int main(int argc, char **argv) {
   std::string stage = "setup";
   try {
-    if (argc != 2)
-      throw std::invalid_argument("usage: target-sampling METALLIB");
+    const bool gather = argc == 3 && std::string(argv[2]) == "gather";
+    if (argc != 2 && !gather)
+      throw std::invalid_argument("usage: target-sampling METALLIB [gather]");
     stage = "penalty words";
     penaltyWords();
     stage = "penalty lifecycle";
@@ -2989,6 +2990,12 @@ int main(int argc, char **argv) {
     stage = "policies that keep one token";
     onlyTheMostLikelyIsGreedy();
     MetalBackend backend(argv[1]);
+    if (gather) {
+      stage = "parallel gather and fallback";
+      parallelGatherSampling(backend);
+      std::cout << "target_sampling_metal_test: gather PASS\n";
+      return 0;
+    }
     stage = "invalid penalties";
     invalidPenalties(backend);
     stage = "buffer extents";
