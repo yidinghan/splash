@@ -58,8 +58,11 @@ std::vector<std::byte> layerBytes(const kv::PageStorage &storage, uint32_t page,
 
 // Holds the reads of the copies that share it until it opens.
 struct Gate final {
-  void pass() {
+  explicit Gate(kv::SlotRange expected) : expected(expected) {}
+
+  void pass(kv::SlotRange range) {
     std::unique_lock lock(mutex);
+    if (range != expected) wrongRange = true;
     ++waiting;
     changed.notify_all();
     changed.wait(lock, [this] { return open; });
@@ -79,8 +82,9 @@ struct Gate final {
 
   std::mutex mutex;
   std::condition_variable changed;
+  const kv::SlotRange expected;
   uint32_t waiting = 0;
-  bool open = false;
+  bool open = false, wrongRange = false;
 };
 
 class GatedKvCopy final : public TestKvCopy {
@@ -90,7 +94,7 @@ public:
 
   std::optional<std::span<const std::byte>> readAt(uint64_t offset, uint64_t count,
                                                    std::span<std::byte> buffer) const noexcept override {
-    gate_->pass();
+    gate_->pass({offset, count});
     return TestKvCopy::readAt(offset, count, buffer);
   }
 
@@ -152,10 +156,10 @@ KvHistoryStream makeStream(MetalBackend &backend, kv::Layout layout, uint32_t bu
 // A pass over `layers`, each layer's staged pages copied to `readback` before its attention would read them.
 metal::CommandGraph prefillGraph(KvHistoryStream &stream, const Sequence &sequence,
                                  const kv::PageStorage *readback = nullptr, const MetalBuffer &readbackTable = {},
-                                 model::AttentionLayers layers = {0, kLayers}) {
+                                 model::AttentionLayers layers = {0, kLayers}, const ops::AttentionBlocks &list = {}) {
   metal::CommandGraph graph;
   for (uint32_t layer = layers.first; layer < layers.end; ++layer) {
-    const model::PrefillKv staged = stream.addLayer(graph, layer);
+    const model::PrefillKv staged = stream.addLayer(graph, layer, list, list.stride ? 1 : 0);
     for (uint32_t first = kHistoryPages; first < kPages; first += kChunkPages)
       stream.addChunk(graph, layer, first, kChunkPages);
     if (readback)
@@ -209,6 +213,7 @@ void stagesListedPages(MetalBackend &backend, kv::Format format, uint32_t buffer
                                    test::sharedBuffer(backend, 3 * sizeof(uint32_t)), stride, 1};
   sequence.copies[1]->failAll = true; // page 5 belongs to the other lane
   for (const bool fail : {true, false}) {
+    const uint64_t before = sequence.copies[0]->reads();
     sequence.copies[0]->failAll = fail; // page 4
     stream.begin(*sequence.sources, kPages, sequence.table, sequence.pool.layers(), {0, kLayers}, 2 * stride);
     metal::CommandGraph graph;
@@ -225,12 +230,12 @@ void stagesListedPages(MetalBackend &backend, kv::Format format, uint32_t buffer
         counts[2] = 4;
         blocks[0] = entry(5, 0);
         blocks[stride] = entry(4, 1);
-        blocks[stride + 1] = entry(4, 7);
-        blocks[stride + 2] = entry(page, 2);
+        blocks[stride + 1] = entry(page, 2);
+        blocks[stride + 2] = entry(page + 1, 7);
         blocks[stride + 3] = entry(5, 1); // past count
         blocks[2 * stride] = entry(0, 1);
-        blocks[2 * stride + 1] = entry(page, 2);
-        blocks[2 * stride + 2] = entry(page + 1, 7);
+        blocks[2 * stride + 1] = entry(4, 7);
+        blocks[2 * stride + 2] = entry(page, 2);
         blocks[2 * stride + 3] = entry(kPages - 1, 0);
       });
       const auto staged = stream.addLayer(graph, layer, lists, 2);
@@ -241,19 +246,42 @@ void stagesListedPages(MetalBackend &backend, kv::Format format, uint32_t buffer
     }
     static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
     const auto result = stream.end();
-    require(result.readBytes == kv::SlotFormat(layout).layerRange(0).bytes * kLayers * (fail ? 2 : 3),
-            "a layer read beyond the pages of its lists");
+    const kv::SlotFormat slot(layout);
+    const uint64_t page4 = 6 * slot.recordPitch() + slot.recordBytes(); // blocks 1 through 7
+    const uint64_t bytes = 2 * slot.recordBytes() + (fail ? 0 : page4);
+    require(result.readBytes == kLayers * bytes, "a read went beyond the outer blocks of the lists");
+    require(sequence.copies[0]->reads() - before == (fail ? 2 : 1) * kLayers,
+            "a shared page was read again beyond retries");
     require(result.failures ==
                 std::vector<model::KvReadFailure>(fail ? kLayers : 0, {0, (*sequence.sources)[4].block}),
             "a failed filtered read reported the wrong page");
     require(sequence.copies[1]->reads() == 0, "an unlisted page was read");
-    for (uint32_t layer = 0; layer < kLayers; ++layer)
-      for (uint32_t page : {0u, 4u, 7 + 3 * layer, 8 + 3 * layer, kPages - 1}) {
-        const auto bytes = layerBytes(out.storage, page, layer);
-        require(fail && page == 4 ? std::ranges::all_of(bytes, [](std::byte b) { return b == std::byte{}; })
-                                  : bytes == sequence.expected[page][layer],
-                "a selected history page has the wrong contents");
+    for (uint32_t layer = 0; layer < kLayers; ++layer) {
+      for (uint32_t page : {0u, kPages - 1})
+        require(layerBytes(out.storage, page, layer) == sequence.expected[page][layer],
+                "a Full page has the wrong contents");
+      if (fail)
+        require(std::ranges::all_of(layerBytes(out.storage, 4, layer), [](std::byte b) { return b == std::byte{}; }),
+                "a failed partial read left bytes in staging");
+      const auto check = [&](uint32_t page, uint32_t block) {
+        std::span<const std::byte> expected = sequence.expected[page][layer];
+        for (const auto tensor : out.storage.layerSpans(page, layer)) {
+          const uint64_t bytes = tensor.size() / (layout.kvHeads * kv::SlotFormat::kBlocksPerPage);
+          for (uint32_t head = 0; head < layout.kvHeads; ++head) {
+            const uint64_t offset = (head * kv::SlotFormat::kBlocksPerPage + block) * bytes;
+            require(std::ranges::equal(tensor.subspan(offset, bytes), expected.subspan(offset, bytes)),
+                    "a listed block has the wrong contents");
+          }
+          expected = expected.subspan(tensor.size());
+        }
+      };
+      if (!fail) {
+        check(4, 1);
+        check(4, 7);
       }
+      check(7 + 3 * layer, 2);
+      check(8 + 3 * layer, 7);
+    }
   }
   std::cout << "listed pages: " << kv::formatName(format) << ", " << buffers << " buffer(s) PASS\n";
 }
@@ -453,7 +481,9 @@ void lifecycle(MetalBackend &backend) {
 void endsTheReadsOfACommandGivenUp(MetalBackend &backend, bool selective) {
   const kv::Layout layout = layoutOf(kv::Format::Int8);
   Sequence sequence(backend, layout);
-  const auto gate = std::make_shared<Gate>();
+  constexpr uint32_t block = 3;
+  const kv::SlotFormat format(layout);
+  const auto gate = std::make_shared<Gate>(selective ? format.recordRange(0, block) : format.layerRange(0));
   std::vector<KvPageSource> pages(kPages);
   std::vector<std::shared_ptr<GatedKvCopy>> copies;
   for (uint32_t page = 0; page < kPages; ++page) {
@@ -466,8 +496,18 @@ void endsTheReadsOfACommandGivenUp(MetalBackend &backend, bool selective) {
   const std::shared_ptr<const KvPageSources> sources = sourcesOf(pages);
   KvHistoryStream stream = makeStream(backend, layout, 1);
   require(stream.reserve(kPages).granted(), "staging was refused");
-  stream.begin(*sources, kPages, sequence.table, sequence.pool.layers(), {0, kLayers}, selective ? 32 : 0);
-  const metal::CommandGraph graph = prefillGraph(stream, sequence);
+  ops::AttentionBlocks list;
+  if (selective) {
+    constexpr uint32_t entries = 32;
+    list = {test::sharedBuffer(backend, entries * sizeof(uint32_t)), test::sharedBuffer(backend, sizeof(uint32_t)),
+            entries, 0};
+    *static_cast<uint32_t *>(list.counts.contents()) = entries;
+    for (uint32_t page = 0; page < entries; ++page)
+      static_cast<uint32_t *>(list.lists.contents())[page] =
+          ((page * kv::SlotFormat::kBlocksPerPage + block) << SPLASH_ATTENTION_BLOCK_ROW_BITS) | 1u;
+  }
+  stream.begin(*sources, kPages, sequence.table, sequence.pool.layers(), {0, kLayers}, list.stride);
+  const metal::CommandGraph graph = prefillGraph(stream, sequence, nullptr, {}, {0, kLayers}, list);
   metal::CommandTicket command = backend.submitCommandAsync(graph.command());
   constexpr uint32_t kTaken = 9;
   const bool held = gate->hold(kTaken);
@@ -481,8 +521,10 @@ void endsTheReadsOfACommandGivenUp(MetalBackend &backend, bool selective) {
   require(held, "the first layer's host step did not read with the readers");
   uint64_t reads = 0;
   for (const auto &copy : copies) reads += copy->reads();
+  require(!gate->wrongRange, "the reader requested the wrong block range");
+  const uint64_t bytes = kTaken * gate->expected.bytes;
   require(result.failures.empty() && reads == kTaken && stream.stats().pages == kTaken &&
-              stream.stats().read.count == 0,
+              result.readBytes == bytes && stream.stats().bytes == bytes && stream.stats().read.count == 0,
           "a command given up read past the reads its step had taken, or timed them");
   std::cout << "kv_history_stream_test: a command given up PASS\n";
 }

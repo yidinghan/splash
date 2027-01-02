@@ -863,10 +863,14 @@ the SSD](server.md#kv-on-the-ssd)). In a decode step, a host step after each
 layer's selection finds the listed blocks in the hot block cache
 (`KvBlockCache`), reads the missing ones, and gives the attention a location for
 each. In a prompt, `KvHistoryStream` stages one layer's pages at a time, and the
-usual kernels run over the staging. A command none of whose requests has such a
-page encodes as if spilling did not exist. A family declares its block size and
-row counts in `model::SparseKvShape`, from which the memory plan sizes the
-cache.
+usual kernels run over the staging. When one chunk's lists cover the command
+and their total capacity is below the number of spilled blocks, the stream
+requests one range per listed SSD page per layer, from its first listed block
+through its last. Otherwise it requests whole pages. The file extends reads
+as needed for alignment and checksum verification. A command none of whose
+requests has such a page encodes as if spilling did not exist. A family
+declares its block size and row counts in `model::SparseKvShape`, from which
+the memory plan sizes the cache.
 
 ### Attention over selected tokens
 

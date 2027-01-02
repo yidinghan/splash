@@ -294,12 +294,31 @@ void testTransfersAndScatters() {
     kv::Layout stagingLayout = cacheLayout;
     stagingLayout.attentionLayers = 1;
     test::HostKvPages staging(stagingLayout, 1);
-    const SlotRange run = format.layerRange(layout.attentionLayers - 1);
-    format.scatterLayer(std::span(payload).subspan(run.offset, run.bytes), staging.layerSpans(0, 0));
-    const SlotFormat::LayerSpans last = pages.layerSpans(0, layout.attentionLayers - 1);
-    const SlotFormat::LayerSpans staged = staging.layerSpans(0, 0);
+    const uint32_t layer = layout.attentionLayers - 1;
+    const auto spans = staging.layerSpans(0, 0);
+    const std::vector<std::byte> untouched(format.recordBytes(), std::byte{0x5a});
+    for (uint32_t first = 0; first < kBlocks; ++first) {
+      for (uint32_t end = first + 1; end <= kBlocks; ++end) {
+        const SlotRange range = format.layerRange(layer, first, end);
+        const SlotRange last = format.recordRange(layer, end - 1);
+        require(range.offset == format.recordRange(layer, first).offset &&
+                    range.offset + range.bytes == last.offset + last.bytes,
+                "a partial read went beyond its outer records");
+        for (const auto span : spans) std::ranges::fill(span, untouched.front());
+        format.scatterLayer(std::span(payload).subspan(range.offset, range.bytes), spans, first, end);
+        for (uint32_t block = 0; block < kBlocks; ++block) {
+          const auto actual = expectedRecord(stagingLayout, staging, 0, 0, block);
+          const bool read = block >= first && block < end;
+          require(read ? actual == expectedRecord(layout, pages, 0, layer, block) : actual == untouched,
+                  "a partial read misplaced a record or touched an unlisted block");
+        }
+      }
+    }
+    const SlotRange run = format.layerRange(layer);
+    format.scatterLayer(std::span(payload).subspan(run.offset, run.bytes), spans);
+    const SlotFormat::LayerSpans last = pages.layerSpans(0, layer);
     for (uint32_t tensor = 0; tensor < 4; ++tensor)
-      require(std::ranges::equal(staged[tensor], last[tensor]), "a layer's run did not land as the layer");
+      require(std::ranges::equal(spans[tensor], last[tensor]), "a layer's run did not land as the layer");
     format.scatterIndex(std::span(payload).subspan(index.offset, index.bytes), pages.indexSpans(2));
     const auto restoredIndex = pages.indexSpans(2);
     for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer)
@@ -318,6 +337,14 @@ void testRejections() {
           "a record past the layers was placed");
   rejects([&] { static_cast<void>(format.recordRange(0, kBlocks)); }, "outside the page",
           "a record past the blocks was placed");
+  rejects([&] { static_cast<void>(format.layerRange(0, 2, 2)); }, "outside the page",
+          "an empty range was placed");
+  rejects([&] { format.scatterLayer(record, pages.layerSpans(0, 0), 2, 1); }, "outside the page",
+          "a reversed range was scattered");
+  rejects([&] { format.scatterLayer(record, pages.layerSpans(0, 0), 1, kBlocks + 1); }, "outside the page",
+          "a range was scattered past the last block");
+  rejects([&] { format.scatterLayer(record, pages.layerSpans(0, 0), 2, 4); }, "another size",
+          "a short range was scattered");
   rejects([&] { format.scatterRecord(record, pages.layerSpans(0, 0), kBlocks); }, "outside the page",
           "a record was scattered past the page's places");
   rejects([&] { format.scatterRecord(std::span(record).first(100), pages.layerSpans(0, 0), 0); }, "another size",

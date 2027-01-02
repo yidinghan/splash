@@ -7,11 +7,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <functional>
 #include <mutex>
 #include <numeric>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -45,11 +45,16 @@ struct KvHistoryStream::Impl {
     uint64_t block = 0;
     std::shared_ptr<const KvCopy> copy;
   };
+  // One read of run.pages[index], from its first listed block through its last.
+  struct Read final {
+    uint32_t index;
+    uint8_t first = 0, end = kv::SlotFormat::kBlocksPerPage;
+  };
   // One layer's reads, once started, and whether a chunk staged its history.
   struct LayerReads final {
     std::shared_ptr<SsdReaders::Batch> batch;
-    // If present, batch task i reads run.pages[(*selected)[i]].
-    std::shared_ptr<const std::vector<uint32_t>> selected;
+    // Null for a read of the whole history.
+    std::shared_ptr<const std::vector<Read>> selected;
     bool staged = false;
   };
   // A command's stream, from begin() to end(); `pages` are those before commandPages with only
@@ -86,7 +91,7 @@ struct KvHistoryStream::Impl {
   // Under the lock.
   void drainLocked() noexcept;
   // A reader task: throws when the page cannot be read.
-  void readPage(uint32_t layer, const Page &page) const;
+  void readPage(uint32_t layer, const Page &page, const Read &read) const;
 
   const kv::SlotFormat format;
   const std::shared_ptr<SsdReaders> readers;
@@ -122,10 +127,11 @@ KvHistoryStream::Impl::Impl(metal::MetalBackend &backend, metal::AllocationAdmis
   counts.buffers = buffers;
 }
 
-void KvHistoryStream::Impl::readPage(uint32_t layer, const Page &page) const {
+void KvHistoryStream::Impl::readPage(uint32_t layer, const Page &page, const Read &read) const {
   const std::array<std::span<std::byte>, 4> staged = staging[layer % buffers]->layerSpans(page.page, 0);
-  if (const std::optional<std::span<const std::byte>> records = readKvCopy(*page.copy, format.layerRange(layer))) {
-    format.scatterLayer(*records, staged);
+  const kv::SlotRange range = format.layerRange(layer, read.first, read.end);
+  if (const auto records = readKvCopy(*page.copy, range)) {
+    format.scatterLayer(*records, staged, read.first, read.end);
     return;
   }
   // The sequence's attention reads the page before the sequence fails.
@@ -143,18 +149,24 @@ void KvHistoryStream::Impl::startLocked(uint32_t layer, const ops::AttentionBloc
     if (!lists || !counts || !blocks.stride || end > blocks.counts.sizeBytes() / sizeof(uint32_t) ||
         end > blocks.lists.sizeBytes() / sizeof(uint32_t) / blocks.stride)
       throw std::logic_error("a history layer needs its block lists");
+    // Union the eight block bits across lists so even a page shared by several lists takes one read.
+    static_assert(kv::SlotFormat::kBlocksPerPage == 8);
     std::vector<uint8_t> wanted(run.commandPages);
     for (uint64_t list = blocks.list; list < end; ++list) {
       const uint32_t *entry = lists + list * blocks.stride;
       for (uint32_t i = 0; i < std::min(counts[list], blocks.stride); ++i) {
         const uint32_t block = entry[i] >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
         const uint32_t page = block >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS;
-        if (page < wanted.size()) wanted[page] = 1;
+        if (page < wanted.size()) wanted[page] |= 1u << (block % kv::SlotFormat::kBlocksPerPage);
       }
     }
-    auto selected = std::make_shared<std::vector<uint32_t>>();
-    for (size_t i = 0; i < run.pages->size(); ++i)
-      if (wanted[(*run.pages)[i].page]) selected->push_back(static_cast<uint32_t>(i));
+    auto selected = std::make_shared<std::vector<Read>>();
+    for (uint32_t i = 0; i < run.pages->size(); ++i) {
+      const uint8_t mask = wanted[(*run.pages)[i].page];
+      if (!mask) continue;
+      const uint8_t first = std::countr_zero(mask), end = std::bit_width(mask);
+      selected->push_back({i, first, end});
+    }
     reads.selected = std::move(selected);
   }
   const size_t tasks = reads.selected ? reads.selected->size() : run.pages->size();
@@ -165,7 +177,8 @@ void KvHistoryStream::Impl::startLocked(uint32_t layer, const ops::AttentionBloc
     };
   reads.batch = readers->start(
       tasks, [this, layer, pages = run.pages, selected = reads.selected](size_t index) {
-        readPage(layer, (*pages)[selected ? (*selected)[index] : index]);
+        const Read read = selected ? (*selected)[index] : Read{static_cast<uint32_t>(index)};
+        readPage(layer, (*pages)[read.index], read);
       },
       readers->readers(), std::move(ended));
 }
@@ -357,10 +370,17 @@ KvStreamResult KvHistoryStream::end() {
     const size_t taken = batch.taken(), failed = batch.tally().failures;
     ++impl.counts.layers;
     impl.counts.pages += taken - failed;
-    result.readBytes += (taken - failed) * impl.layerBytes;
-    for (size_t index = 0; failed && index < taken; ++index)
-      if (batch.failed(index))
-        result.failures.push_back({0, (*run.pages)[reads.selected ? (*reads.selected)[index] : index].block});
+    if (!reads.selected && !failed) {
+      result.readBytes += taken * impl.layerBytes;
+      continue;
+    }
+    for (uint32_t index = 0; index < taken; ++index) {
+      const Impl::Read read = reads.selected ? (*reads.selected)[index] : Impl::Read{index};
+      if (failed && batch.failed(index))
+        result.failures.push_back({0, (*run.pages)[read.index].block});
+      else
+        result.readBytes += impl.format.layerRange(0, read.first, read.end).bytes;
+    }
   }
   impl.counts.bytes += result.readBytes;
   ++impl.counts.commands;

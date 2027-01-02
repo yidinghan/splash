@@ -54,8 +54,8 @@ public:
   [[nodiscard]] uint64_t shortfallBytes(uint32_t pages) const noexcept;
   uint64_t releaseIdle();
 
-  // Starts the first layer's reads of the sources' pages before commandPages. Where listEntries is below the pages'
-  // block count, a layer's reads wait for addLayer's lists and take just the pages they name.
+  // Starts the first layer's reads of the sources' pages before commandPages. When listEntries is nonzero and
+  // below the pages' block count, reads wait for addLayer's lists. Only listed blocks of Index pages are guaranteed.
   void begin(const KvPageSources &sources, uint32_t commandPages, const metal::MetalBuffer &poolTable,
              std::span<const SplashKvLayer> poolLayers, AttentionLayers layers, uint64_t listEntries = 0);
   // A host step that finishes the layer's reads and, with two buffers, starts the next layer's; returns the staged

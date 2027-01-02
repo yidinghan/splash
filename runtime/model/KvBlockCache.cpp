@@ -170,9 +170,7 @@ void KvBlockCache::Impl::place(uint32_t held) {
 }
 
 kv::SlotRange KvBlockCache::Impl::spanRange(uint32_t layer, const Span &span) const {
-  const kv::SlotRange first = format.recordRange(layer, reads[span.first].place);
-  const kv::SlotRange last = format.recordRange(layer, reads[span.end - 1].place);
-  return {first.offset, last.offset + last.bytes - first.offset};
+  return format.layerRange(layer, reads[span.first].place, reads[span.end - 1].place + 1);
 }
 
 void KvBlockCache::Impl::readSpan(uint32_t layer, const Span &span) const {

@@ -97,9 +97,10 @@ SlotRange SlotFormat::recordRange(uint32_t layer, uint32_t block) const {
   return {recordsOffset_ + (uint64_t{layer} * kBlocksPerPage + block) * recordPitch_, recordBytes_};
 }
 
-SlotRange SlotFormat::layerRange(uint32_t layer) const {
-  const SlotRange first = recordRange(layer, 0);
-  return {first.offset, (kBlocksPerPage - 1) * recordPitch_ + recordBytes_};
+SlotRange SlotFormat::layerRange(uint32_t layer, uint32_t first, uint32_t end) const {
+  const SlotRange record = recordRange(layer, first);
+  if (first >= end || end > kBlocksPerPage) throw std::out_of_range("KV block range is outside the page");
+  return {record.offset, (end - first - 1) * recordPitch_ + recordBytes_};
 }
 
 std::vector<std::span<const std::byte>> SlotFormat::recordOrder(std::span<const std::span<std::byte>> index,
@@ -154,12 +155,12 @@ void SlotFormat::scatterRecord(std::span<const std::byte> record, const LayerSpa
   });
 }
 
-void SlotFormat::scatterLayer(std::span<const std::byte> records, const LayerSpans &layer) const {
-  requireRecords();
-  if (records.size() != (kBlocksPerPage - 1) * recordPitch_ + recordBytes_)
+void SlotFormat::scatterLayer(std::span<const std::byte> records, const LayerSpans &layer, uint32_t first,
+                              uint32_t end) const {
+  if (records.size() != layerRange(0, first, end).bytes)
     throw std::invalid_argument("a KV layer's records have another size");
-  for (uint32_t place = 0; place < kBlocksPerPage; ++place)
-    scatterRecord(records.subspan(place * recordPitch_, recordBytes_), layer, place);
+  for (uint32_t place = first; place < end; ++place)
+    scatterRecord(records.subspan((place - first) * recordPitch_, recordBytes_), layer, place);
 }
 
 } // namespace splash::kv

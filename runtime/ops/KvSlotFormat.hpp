@@ -49,7 +49,8 @@ public:
   // Tests.
   [[nodiscard]] uint64_t recordPitch() const;
   [[nodiscard]] SlotRange recordRange(uint32_t layer, uint32_t block) const;
-  [[nodiscard]] SlotRange layerRange(uint32_t layer) const;
+  // One read from block first up to, but not including, end, with the padding between records.
+  [[nodiscard]] SlotRange layerRange(uint32_t layer, uint32_t first = 0, uint32_t end = kBlocksPerPage) const;
 
   // In slot order, with the zeros between.
   template <class Pages>
@@ -63,7 +64,8 @@ public:
   void scatterIndex(std::span<const std::byte> index, std::span<const std::span<std::byte>> indexSpans) const;
   // Into block `place` of the layer.
   void scatterRecord(std::span<const std::byte> record, const LayerSpans &layer, uint32_t place) const;
-  void scatterLayer(std::span<const std::byte> records, const LayerSpans &layer) const;
+  void scatterLayer(std::span<const std::byte> records, const LayerSpans &layer, uint32_t first = 0,
+                    uint32_t end = kBlocksPerPage) const;
 
 private:
   // Version 1: the index, then every record, the zeros between.
